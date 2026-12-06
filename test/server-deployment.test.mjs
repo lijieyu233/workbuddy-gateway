@@ -33,6 +33,23 @@ test('服务器部署：管理登录、跨站保护、外网地址和独立 Bear
     assert.equal(page.status, 302);
     assert.equal(page.headers.get('location'), '/login?next=%2Fworkbuddy-gateway%2F');
     assert.equal((await fetch(`${base}/api/state`)).status, 401);
+    for (const [assetPath, expectedType] of [
+      ['/favicon.svg', /^image\/svg\+xml\b/],
+      ['/favicon.ico', /^image\/x-icon\b/],
+      ['/favicon-32.png', /^image\/png\b/],
+      ['/apple-touch-icon.png', /^image\/png\b/],
+      ['/icon-192.png', /^image\/png\b/],
+      ['/icon-512.png', /^image\/png\b/],
+      ['/manifest.webmanifest', /^application\/manifest\+json;\s*charset=utf-8$/i],
+    ]) {
+      const asset = await fetch(`${base}${assetPath}`);
+      assert.equal(asset.status, 200, assetPath);
+      assert.match(asset.headers.get('content-type') || '', expectedType, assetPath);
+      assert.ok((await asset.arrayBuffer()).byteLength > 0, assetPath);
+      const head = await fetch(`${base}${assetPath}`, { method: 'HEAD' });
+      assert.equal(head.status, 200, `HEAD ${assetPath}`);
+      assert.match(head.headers.get('content-type') || '', expectedType, `HEAD ${assetPath}`);
+    }
     const headers = { cookie: 'navi_session=valid' };
     const state = await fetch(`${base}/api/state`, { headers });
     assert.equal(state.status, 200);

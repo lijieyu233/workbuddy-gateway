@@ -15,7 +15,17 @@ import { scanDesktopAccounts } from './accounts.js';
 import { RequestLog } from './requestlog.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
-const PANEL_HTML = join(here, 'panel', 'index.html');
+const PANEL_DIR = join(here, 'panel');
+const PANEL_HTML = join(PANEL_DIR, 'index.html');
+const PANEL_ASSETS = {
+  '/favicon.svg': { file: 'favicon.svg', type: 'image/svg+xml' },
+  '/favicon.ico': { file: 'favicon.ico', type: 'image/x-icon' },
+  '/favicon-32.png': { file: 'favicon-32.png', type: 'image/png' },
+  '/apple-touch-icon.png': { file: 'apple-touch-icon.png', type: 'image/png' },
+  '/icon-192.png': { file: 'icon-192.png', type: 'image/png' },
+  '/icon-512.png': { file: 'icon-512.png', type: 'image/png' },
+  '/manifest.webmanifest': { file: 'manifest.webmanifest', type: 'application/manifest+json; charset=utf-8' },
+};
 
 const MAX_BODY = 32 * 1024 * 1024;
 
@@ -32,6 +42,17 @@ export function createGateway({ config, pool }) {
     const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     try {
       if (url.pathname.startsWith('/v1/')) return await handleOpenAi(req, res, url, { config, pool, bridge, log });
+      const asset = PANEL_ASSETS[url.pathname];
+      if (asset && (req.method === 'GET' || req.method === 'HEAD')) {
+        const body = readFileSync(join(PANEL_DIR, asset.file));
+        res.writeHead(200, {
+          'content-type': asset.type,
+          'content-length': body.length,
+          'cache-control': 'public, max-age=86400',
+        });
+        res.end(req.method === 'HEAD' ? undefined : body);
+        return;
+      }
       const isPage = url.pathname === '/' || url.pathname === '/index.html';
       if (panelAuthUrl && (isPage || url.pathname.startsWith('/api/'))) {
         const auth = await fetch(panelAuthUrl, {
@@ -64,7 +85,6 @@ export function createGateway({ config, pool }) {
         res.end(html);
         return;
       }
-      if (url.pathname === '/favicon.ico') { res.writeHead(204); res.end(); return; }
       res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: { message: 'not found', type: 'not_found' } }));
     } catch (error) {
