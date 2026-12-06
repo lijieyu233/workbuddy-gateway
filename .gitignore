@@ -4,6 +4,7 @@ node_modules/
 # 网关本地数据：账号令牌、API Key、请求日志都在这里
 # 这是最关键的排除项——提交出去等于公开所有账号凭据
 .devhome/
+.workbuddy-gateway/
 *.log
 
 # 导出/导入时可能落在项目目录里的账号文件

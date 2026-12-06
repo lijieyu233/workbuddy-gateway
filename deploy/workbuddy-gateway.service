@@ -1,0 +1,23 @@
+[Unit]
+Description=WorkBuddy Gateway (OpenAI-compatible reverse proxy)
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/data/docker/workbuddy-gateway
+Environment=WORKBUDDY_GATEWAY_HOME=/data/docker/workbuddy-gateway/.workbuddy-gateway
+Environment=WORKBUDDY_GATEWAY_PANEL_AUTH_URL=http://127.0.0.1/auth/status
+Environment=WORKBUDDY_GATEWAY_PUBLIC_URL=http://134.175.67.86/workbuddy-gateway
+Environment=NODE_OPTIONS=--max-old-space-size=200
+ExecStart=/data/node-runtimes/node-v24.21.0-linux-x64/bin/node src/cli.js --port 57282 --lan
+Restart=always
+RestartSec=3
+StandardOutput=append:/var/log/workbuddy-gateway.log
+StandardError=append:/var/log/workbuddy-gateway.log
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

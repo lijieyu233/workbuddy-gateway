@@ -20,6 +20,9 @@ const PANEL_HTML = join(here, 'panel', 'index.html');
 const MAX_BODY = 32 * 1024 * 1024;
 
 export function createGateway({ config, pool }) {
+  // 服务器部署可复用现有服务面板的登录会话；桌面端不设置这些环境变量。
+  const panelAuthUrl = process.env.WORKBUDDY_GATEWAY_PANEL_AUTH_URL || '';
+  const publicUrl = (process.env.WORKBUDDY_GATEWAY_PUBLIC_URL || '').replace(/\/+$/, '');
   ensureApiKey(config);
   const log = new RequestLog(config);
   if (!pool.catalog) pool.syncCatalog().catch(() => { ensureCatalogFallback(pool); });
@@ -29,7 +32,32 @@ export function createGateway({ config, pool }) {
     const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     try {
       if (url.pathname.startsWith('/v1/')) return await handleOpenAi(req, res, url, { config, pool, bridge, log });
-      if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url, { config, pool, log });
+      const isPage = url.pathname === '/' || url.pathname === '/index.html';
+      if (panelAuthUrl && (isPage || url.pathname.startsWith('/api/'))) {
+        const auth = await fetch(panelAuthUrl, {
+          headers: { cookie: req.headers.cookie || '' },
+          redirect: 'error', signal: AbortSignal.timeout(5000),
+        });
+        const session = auth.ok ? await auth.json() : {};
+        if (session.authenticated !== true) {
+          if (isPage) {
+            const next = publicUrl ? `${new URL(publicUrl).pathname}/` : '/';
+            res.writeHead(302, { location: `/login?next=${encodeURIComponent(next)}`, 'cache-control': 'no-store' });
+            res.end();
+            return;
+          }
+          return sendJson(res, 401, { error: { message: '请先登录服务器服务面板', type: 'login_required' } });
+        }
+        if (!['GET', 'HEAD'].includes(req.method) && req.headers.origin) {
+          const expected = publicUrl ? new URL(publicUrl).origin : `http://${req.headers.host}`;
+          if (req.headers.origin !== expected) {
+            return sendJson(res, 403, { error: { message: '请从本站面板提交操作', type: 'forbidden' } });
+          }
+        }
+        const renewedCookie = auth.headers.get('set-cookie');
+        if (renewedCookie) res.setHeader('set-cookie', renewedCookie);
+      }
+      if (url.pathname.startsWith('/api/')) return await handleApi(req, res, url, { config, pool, log, publicUrl });
       if (url.pathname === '/' || url.pathname === '/index.html') {
         const html = readFileSync(PANEL_HTML, 'utf8');
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -282,7 +310,7 @@ export function chatToResponses(completion) {
 
 // ---------------------------------------------------------------- 面板控制面
 
-async function handleApi(req, res, url, { config, pool, log }) {
+async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
   if (!config.allowPanelFromLan && !isLoopback(req)) {
     return sendJson(res, 403, { error: { message: '面板默认只允许本机访问', type: 'forbidden' } });
   }
@@ -311,10 +339,11 @@ async function handleApi(req, res, url, { config, pool, log }) {
       endpoint: {
         host: config.listen === 'lan' ? '0.0.0.0' : '127.0.0.1',
         port: config.port,
-        baseUrl: `http://127.0.0.1:${config.port}/v1`,
+        baseUrl: publicUrl ? `${publicUrl}/v1` : `http://127.0.0.1:${config.port}/v1`,
+        public: Boolean(publicUrl),
         // 局域网模式下要给真实网卡地址，不能放 <本机IP> 这种占位符——
         // 那等于让用户自己去猜，而且填进客户端也是错的。
-        lanUrls: lan.map((ip) => `http://${ip}:${config.port}/v1`),
+        lanUrls: publicUrl ? [] : lan.map((ip) => `http://${ip}:${config.port}/v1`),
         lanAddresses: lan,
       },
     });

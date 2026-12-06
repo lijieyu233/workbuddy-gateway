@@ -58,7 +58,15 @@
 
 ## 快速开始
 
-**软件位置**：`D:\document\code\my_project\workbuddy-gateway`
+**软件位置**：`D:\document\code\my_project\tools\workbuddy-gateway`
+
+### 服务器部署
+
+- 管理页：`http://134.175.67.86/workbuddy-gateway/`，使用服务器服务面板的现有登录账号。
+- OpenAI Base URL：`http://134.175.67.86/workbuddy-gateway/v1`。
+- API Key：登录管理页后，点击密钥文字可查看完整值，旁边的复制按钮会复制完整密钥；API 请求仍使用 `Authorization: Bearer agt_...`。
+- 服务目录：`/data/docker/workbuddy-gateway`；账号和密钥保存在其中的 `.workbuddy-gateway/`，更新源码时不要覆盖。
+- 服务由 `workbuddy-gateway.service` 管理并开机启动，运行 Node.js 24。部署配置位于 `deploy/`，运维说明见 [deploy/README.md](deploy/README.md)。
 
 ### 方式一：桌面端（推荐）
 
@@ -86,7 +94,7 @@ npm install
 ### 方式三：命令行
 
 ```sh
-cd /d D:\document\code\my_project\workbuddy-gateway
+cd /d D:\document\code\my_project\tools\workbuddy-gateway
 node src\cli.js            # 默认 127.0.0.1:57282
 node src\cli.js --open     # 启动后自动打开面板
 node src\cli.js --port 6000 --lan

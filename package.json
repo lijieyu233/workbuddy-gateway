@@ -15,7 +15,7 @@
     "start": "node src/cli.js",
     "start:open": "node src/cli.js --open",
     "start:lan": "node src/cli.js --lan --open",
-    "test": "node --test test/gateway.test.mjs test/abort.test.mjs test/lan.test.mjs test/persist.test.mjs test/modelsettings.test.mjs test/nocooldown.test.mjs test/import.test.mjs test/credits.test.mjs test/checkin.test.mjs test/export.test.mjs test/modelnotfound.test.mjs",
+    "test": "node --test test/gateway.test.mjs test/abort.test.mjs test/lan.test.mjs test/persist.test.mjs test/modelsettings.test.mjs test/nocooldown.test.mjs test/import.test.mjs test/credits.test.mjs test/checkin.test.mjs test/export.test.mjs test/modelnotfound.test.mjs test/server-deployment.test.mjs",
     "test:e2e": "node test/e2e-real.mjs",
     "test:realistic": "node test/e2e-realistic.mjs",
     "test:effort": "node test/e2e-effort.mjs",
