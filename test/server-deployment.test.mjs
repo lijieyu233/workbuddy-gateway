@@ -58,7 +58,13 @@ test('服务器部署：管理登录、跨站保护、外网地址和独立 Bear
     assert.equal(data.endpoint.baseUrl, 'http://gateway.example/workbuddy-gateway/v1');
     assert.equal(data.endpoint.public, true);
     assert.deepEqual(data.endpoint.lanUrls, []);
-    assert.equal((await fetch(`${base}/`, { headers })).status, 200);
+    const panelRes = await fetch(`${base}/`, { headers });
+    assert.equal(panelRes.status, 200);
+    const panelHtml = await panelRes.text();
+    assert.match(panelHtml, /\/panel-static\/pet\/loader\.js/);
+    assert.match(panelHtml, /KIRAKIRA_PET_CONFIG/);
+    assert.match(panelHtml, /window\.desktopWindow/);
+    assert.match(panelHtml, /\/workbuddy-gateway/);
     const forged = await fetch(`${base}/api/keys/reveal`, {
       method: 'POST', headers: { ...headers, origin: 'http://other.example' }, body: '{}',
     });

@@ -1662,6 +1662,10 @@ async function copyToClipboard(text) {
   }
 }
 
+function notifyPet(mood, opts) {
+  try { window.KirakiraPet?.setMood?.(mood, opts); } catch { /* ignore */ }
+}
+
 let toastTimer;
 function toast(message, isError) {
   const el = $('toast');
@@ -1669,6 +1673,9 @@ function toast(message, isError) {
   el.className = 'toast show' + (isError ? ' err' : '');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { el.className = 'toast'; }, 2800);
+  if (isError && message) {
+    notifyPet('error', { bubbleText: message, tone: 'error', revertAfter: 4500 });
+  }
 }
 
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1902,12 +1909,19 @@ function familyOfModel(model) {
 }
 
 /* ---------------- 渲染 ---------------- */
+let lastConnOk = null;
 function setConnStatus(ok, label) {
   const pill = $('conn-pill');
   const text = $('conn-text');
   if (!pill || !text) return;
   pill.classList.toggle('err', !ok);
   text.textContent = label;
+  if (lastConnOk === true && !ok) {
+    notifyPet('error', { bubbleText: '网关连接断开', tone: 'error', revertAfter: 4500 });
+  } else if (lastConnOk === false && ok) {
+    notifyPet('happy', { bubbleText: '网关连接已恢复', tone: 'success', revertAfter: 2600, jump: true });
+  }
+  lastConnOk = Boolean(ok);
 }
 
 function renderKpis({ pool, accounts, credits, models, logs, stats }) {
@@ -2500,6 +2514,7 @@ $('accounts-body').addEventListener('click', async (e) => {
     try {
       const r = await api(`/api/accounts/${probe.dataset.probe}/probe`, { method: 'POST', body: '{}' });
       toast(r.ok ? `可用（${r.model}）` : `不可用：${r.reason}`, !r.ok);
+      if (r.ok) notifyPet('happy', { bubbleText: `账号可用（${r.model}）`, tone: 'success', revertAfter: 2600, jump: true });
     } catch (err) { toast(err.message, true); }
     probe.disabled = false; refresh().catch(() => {}); return;
   }
@@ -2525,7 +2540,9 @@ $('accounts-body').addEventListener('click', async (e) => {
         const p = [];
         if (typeof r.credit === 'number') p.push(`+${r.credit} 积分`);
         if (typeof r.streakDays === 'number') p.push(`连续 ${r.streakDays} 天`);
-        toast(`签到成功${p.length ? '：' + p.join(' · ') : ''}`);
+        const msg = `签到成功${p.length ? '：' + p.join(' · ') : ''}`;
+        toast(msg);
+        notifyPet('happy', { bubbleText: msg, tone: 'success', revertAfter: 3200, jump: true });
       }
     } catch (err) { toast(err.message, true); }
     checkin.disabled = false; refresh().catch(() => {}); return;
@@ -2594,14 +2611,17 @@ async function testModel(modelId, button) {
   const out = document.querySelector(`[data-out="${CSS.escape(modelId)}"]`);
   button.disabled = true;
   if (out) { out.className = 'test-out'; out.textContent = '请求中…'; }
+  notifyPet('think', { bubbleText: `正在测速 ${modelId}`, revertAfter: 12000 });
   try {
     const r = await api('/api/models/test', { method: 'POST', body: JSON.stringify({ modelId }) });
     if (out) {
       out.className = 'test-out ok';
       out.textContent = `首字 ${r.firstTokenMs}ms · 总 ${r.totalMs}ms · 思考 ${r.reasoningTokens} token · 输出 ${r.completionTokens} token`;
     }
+    notifyPet('happy', { bubbleText: `${modelId} 首字 ${r.firstTokenMs}ms`, tone: 'success', revertAfter: 3200, jump: true });
   } catch (err) {
     if (out) { out.className = 'test-out err'; out.textContent = `失败：${err.message}`; }
+    notifyPet('error', { bubbleText: `${modelId} 测速失败`, tone: 'error', revertAfter: 4500 });
   } finally { button.disabled = false; }
 }
 
@@ -2783,6 +2803,37 @@ requestAnimationFrame(syncNavSlider);
 
 refresh().then(() => refreshCheckin()).catch((err) => toast(err.message, true));
 setInterval(() => refresh().catch(() => {}), 5000);
+
+/* ---------------- KiraKira 独立 Web 宠物（仅线上托管路径按需加载） ---------------- */
+(() => {
+  try {
+    const proto = location.protocol;
+    const path = location.pathname || '/';
+    if (proto !== 'http:' && proto !== 'https:') return;
+    if (window.desktopWindow) return;
+    if (path !== '/workbuddy-gateway' && !path.startsWith('/workbuddy-gateway/')) return;
+    if (document.querySelector('script[data-kirakira-pet-loader="1"]')) return;
+
+    window.KIRAKIRA_PET_CONFIG = {
+      safeBottom: 32,
+      safeRight: 18,
+      zIndex: 1200,
+      theme: 'auto',
+      ...(window.KIRAKIRA_PET_CONFIG || {}),
+    };
+
+    const script = document.createElement('script');
+    script.src = '/panel-static/pet/loader.js';
+    script.async = true;
+    script.dataset.kirakiraPetLoader = '1';
+    script.dataset.safeBottom = '32';
+    script.dataset.safeRight = '18';
+    script.dataset.zIndex = '1200';
+    script.dataset.theme = 'auto';
+    script.onerror = () => {};
+    (document.body || document.head || document.documentElement).appendChild(script);
+  } catch { /* ignore */ }
+})();
 </script>
 </body>
 </html>
