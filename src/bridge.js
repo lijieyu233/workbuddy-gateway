@@ -65,6 +65,8 @@ export class ChatBridge {
     }
 
     const excluded = new Set();
+    const refreshedInAttempt = new Set();
+    let retryAccount;
     let lastFailure;
     // 11128 是「渠道校验」，同一份 body 换个号也是同样结果，所以不能靠换号解决。
     // 唯一有效的兜底是：第一轮用常规净化，被拒后用 dense 模式（把长 system 拆成
@@ -77,7 +79,8 @@ export class ChatBridge {
       if (this.pool.accounts.length === 0) {
         return this.#error(503, 'no_account', '账号池为空：请先在面板里导入 WorkBuddy 账号');
       }
-      const account = this.pool.pick(excluded);
+      const account = retryAccount || this.pool.pick(excluded);
+      retryAccount = undefined;
       if (!account) {
         const summary = this.pool.summary();
         const reason = lastFailure
@@ -110,6 +113,26 @@ export class ChatBridge {
 
       if (!upstream.ok) {
         this.pool.release(account);
+        if (
+          upstream.status === 401
+          && account.refreshToken
+          && this.config.tokenRefresh !== 'off'
+          && !refreshedInAttempt.has(account.id)
+        ) {
+          refreshedInAttempt.add(account.id);
+          const failedToken = account.accessToken;
+          try {
+            await this.pool.ensureFreshToken(account, { force: true, failedToken });
+            retryAccount = account;
+            continue;
+          } catch (error) {
+            const refreshFailure = `令牌失效且自动续期失败（需重新登录）：${error.message}`;
+            excluded.add(account.id);
+            this.pool.markFailure(account, { kind: 'auth', retryable: false }, refreshFailure);
+            lastFailure = `账号 ${account.nickname || account.id}：${refreshFailure}`;
+            continue;
+          }
+        }
         const classification = upstream.classification;
         const message = describeUpstreamFailure(upstream);
         // 额度耗尽时上游会写明恢复时间，用它当冷却终点，别用固定 5 分钟硬猜。
@@ -123,7 +146,6 @@ export class ChatBridge {
           dense = true;
           // 重试也要重新套用逐模型设置，否则第二轮会把推理强度/关闭思考丢掉。
           body = shapeChatBody(applyModelSettings(shapedRequest, catalogModel, setting).body, { dense: true });
-          this.pool.markFailure(account, classification, message, resetAtMs);
           lastFailure = `渠道校验拒绝（11128），已改用分段模式重试：${message}`;
           continue;
         }
@@ -136,7 +158,6 @@ export class ChatBridge {
           const slim = slimBody(body);
           if (slim.removed.length > 0) {
             body = slim.body;
-            this.pool.markFailure(account, classification, message, resetAtMs);
             lastFailure = `上游拒绝参数，已去掉 ${slim.removed.join('/')} 重试：${message}`;
             continue;
           }
@@ -165,7 +186,6 @@ export class ChatBridge {
           const enabled = entries.filter((m) => m.setting?.enabled === true);
           const list = enabled.length > 0 ? enabled : entries;
           const available = list.slice(0, 8).map((m) => m.id);
-          this.pool.markFailure(account, classification, message, resetAtMs);
           const hint = available.length
             ? `模型 "${model}" 不存在。可用的有：${available.join(' / ')}`
             : `模型 "${model}" 不存在，且当前没有已启用的模型`;
@@ -178,15 +198,17 @@ export class ChatBridge {
         }
 
         // 账号级失败（令牌失效/配额/被封/5xx）：这个号不行，换成池里下一个。
-        // 请求级失败（400 参数错、排队）：换谁都是同一结果，直接回给调用方，
-        // 否则一次错误请求会把整池账号逐个冷却掉。
+        // 请求级失败（400 参数错、11128 渠道校验、排队）：换谁都是同一结果，直接回给调用方，
+        // 不污染健康账号的失败状态。
         if (classification.accountScoped && this.config.autoRotate) {
           excluded.add(account.id);
           this.pool.markFailure(account, classification, message, resetAtMs);
           lastFailure = `账号 ${account.nickname || account.id}：${message}`;
           continue;
         }
-        this.pool.markFailure(account, classification, message, resetAtMs);
+        if (classification.accountScoped) {
+          this.pool.markFailure(account, classification, message, resetAtMs);
+        }
         this.log.push({
           id: requestId, method: 'POST', path: '/v1/chat/completions', model, accountId: account.id,
           stream: wantsStream, status: upstream.status, ms: Date.now() - startedAt, error: message,

@@ -497,19 +497,17 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
     if (!account) return sendJson(res, 404, { error: { message: '账号不存在', type: 'not_found' } });
     if (action === 'reset') {
       // 「复位」要有可感知的结果，否则就是假按钮。
-      // 现在它做三件真实的事：
-      //   1. 清掉失败记录（让这个号立刻回到正常选号排位）；
-      //   2. 重新拉一次余额和签到（顺手把可能过期的显示刷新）；
-      //   3. 尝试续期令牌（如果之前因为令牌问题失败过）。
-      const account = pool.get(id);
-      pool.clearError(account);
-      const result = { ok: true, clearedError: true };
+      // 先尝试自动续期并同步真实余额与签到状态；只有真正刷新成功才清除旧故障标记，
+      // 刷新/续期失败时如实保留或回写最新报错，绝不"假清错"。
+      const result = { ok: true, clearedError: false };
       try {
-        await pool.ensureFreshToken(account);
         const usage = await pool.syncAccountUsage(id);
+        pool.clearError(account);
+        result.clearedError = true;
         result.credits = usage.credits;
         result.checkin = usage.checkin ? { today_checked_in: usage.checkin.today_checked_in, streak_days: usage.checkin.streak_days } : undefined;
         result.refreshed = true;
+        if (usage.errors) result.warnings = usage.errors;
       } catch (error) {
         result.refreshed = false;
         result.refreshError = error.message;
@@ -517,22 +515,44 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
       return sendJson(res, 200, { ...result, pool: pool.summary() });
     }
     if (action === 'usage') {
-      const usage = await pool.syncAccountUsage(id);
-      return sendJson(res, 200, usage);
+      try {
+        const usage = await pool.syncAccountUsage(id);
+        return sendJson(res, 200, usage);
+      } catch (error) {
+        return sendJson(res, 502, { error: { message: error.message, type: 'upstream' } });
+      }
     }
     if (action === 'checkin') {
       // 签到是真实副作用（会领到积分）。已签到时上游回 10001，
       // 这里当成功返回并标注 alreadyCheckedIn，不让面板显示成红色错误。
       try {
         const result = await pool.checkin(id);
-        return sendJson(res, result.ok ? 200 : 502, result);
+        return sendJson(res, result.ok ? 200 : 502, { ...result, pool: pool.summary() });
       } catch (error) {
-        return sendJson(res, 502, { ok: false, message: error.message });
+        return sendJson(res, 502, { ok: false, message: error.message, pool: pool.summary() });
       }
     }
     // probe：真发一条最小请求，会真实计费，按钮上必须写明。
     const model = (await readBody(req))?.model || 'deepseek-v4.1-flash';
-    const result = await pool.upstream.probe(account, model);
+    try {
+      await pool.ensureFreshToken(account);
+    } catch (error) {
+      const reason = `令牌续期失败：${error.message}`;
+      pool.markFailure(account, { kind: 'auth', retryable: false }, reason);
+      return sendJson(res, 200, { ok: false, model, status: 401, reason, kind: 'auth' });
+    }
+    let result = await pool.upstream.probe(account, model);
+    if (!result.ok && result.status === 401 && account.refreshToken && config.tokenRefresh !== 'off') {
+      const failedToken = account.accessToken;
+      try {
+        await pool.ensureFreshToken(account, { force: true, failedToken });
+        result = await pool.upstream.probe(account, model);
+      } catch (error) {
+        const reason = `令牌失效且自动续期失败：${error.message}`;
+        pool.markFailure(account, { kind: 'auth', retryable: false }, reason);
+        return sendJson(res, 200, { ok: false, model, status: 401, reason, kind: 'auth' });
+      }
+    }
     if (result.ok) {
       await result.response.text();
       pool.clearError(account);
@@ -543,27 +563,29 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
   }
 
   if (route === 'POST /api/checkin/refresh') {
-    // 只读地查一遍每个账号的签到状态（不执行签到）。
-    // 面板加载时调一次，这样「今天签没签」有真实数据可显示，
-    // 而不是一排「—」等着用户逐个点。
+    // 只读地查一遍每个账号的余额与签到状态（不执行签到），遇 401 自动尝试续期。
     const results = [];
     for (const account of pool.accounts) {
       try {
-        await pool.ensureFreshToken(account);
-        const status = await pool.upstream.fetchCheckin(account);
-        if (status) {
-          const rt = pool.runtimeOf(account.id);
-          rt.checkin = status;
-          account.checkin = status;
-          results.push({ id: account.id, ok: true, todayCheckedIn: status.today_checked_in === true });
-        } else {
-          results.push({ id: account.id, ok: false, reason: '上游没有返回签到状态' });
-        }
+        const usage = await pool.syncAccountUsage(account.id);
+        results.push({
+          id: account.id,
+          nickname: account.nickname || account.uin || account.id,
+          ok: true,
+          todayCheckedIn: usage.checkin ? usage.checkin.today_checked_in === true : undefined,
+          streakDays: usage.checkin?.streak_days ?? undefined,
+          credits: usage.credits,
+          ...(usage.errors ? { warnings: usage.errors } : {}),
+        });
       } catch (error) {
-        results.push({ id: account.id, ok: false, reason: error.message });
+        results.push({
+          id: account.id,
+          nickname: account.nickname || account.uin || account.id,
+          ok: false,
+          reason: error.message,
+        });
       }
     }
-    pool.persist();
     return sendJson(res, 200, { results });
   }
 
@@ -733,28 +755,40 @@ function isLikelyVirtual(name, ip) {
  * 让面板上的「思考强度」有可验证的证据。
  */
 async function measureModel({ pool, account, model }) {
-  await pool.ensureFreshToken(account);
-  const setting = pool.modelSnapshot().get(model.id);
-  const shaped = shapeChatBody({
-    model: model.id,
-    stream: true,
-    max_tokens: 120,
-    messages: [
-      { role: 'system', content: 'You are a helpful assistant.' },
-      { role: 'user', content: '3 个人 3 天做 3 个零件，9 个人 9 天做几个？只给数字。' },
-    ],
-  });
-  const withSettings = applyModelSettings(shaped, model, setting);
-  const startedAt = Date.now();
-  const response = await pool.upstream.chat(account, withSettings.body);
-  if (!response.ok) {
-    throw new Error(response.classification?.reason || `HTTP ${response.status}`);
-  }
-  let firstTokenMs = null;
-  let reasoningTokens = 0;
-  let completionTokens = 0;
-  let content = '';
+  pool.acquire(account);
+  let released = false;
+  const releaseOnce = () => {
+    if (released) return;
+    released = true;
+    pool.release(account);
+  };
   try {
+    await pool.ensureFreshToken(account);
+    const setting = pool.modelSnapshot().get(model.id);
+    const shaped = shapeChatBody({
+      model: model.id,
+      stream: true,
+      max_tokens: 120,
+      messages: [
+        { role: 'system', content: 'You are a helpful assistant.' },
+        { role: 'user', content: '3 个人 3 天做 3 个零件，9 个人 9 天做几个？只给数字。' },
+      ],
+    });
+    const withSettings = applyModelSettings(shaped, model, setting);
+    const startedAt = Date.now();
+    let response = await pool.upstream.chat(account, withSettings.body);
+    if (!response.ok && response.status === 401 && account.refreshToken && pool.config.tokenRefresh !== 'off') {
+      const failedToken = account.accessToken;
+      await pool.ensureFreshToken(account, { force: true, failedToken });
+      response = await pool.upstream.chat(account, withSettings.body);
+    }
+    if (!response.ok) {
+      throw new Error(response.classification?.reason || `HTTP ${response.status}`);
+    }
+    let firstTokenMs = null;
+    let reasoningTokens = 0;
+    let completionTokens = 0;
+    let content = '';
     for await (const event of readChunks(response.response.body)) {
       if (event.done) break;
       const chunk = event.data;
@@ -769,19 +803,19 @@ async function measureModel({ pool, account, model }) {
         completionTokens = usage.completion_tokens ?? completionTokens;
       }
     }
+    pool.markSuccess(account, undefined);
+    return {
+      modelId: model.id,
+      firstTokenMs: firstTokenMs ?? (Date.now() - startedAt),
+      totalMs: Date.now() - startedAt,
+      reasoningTokens,
+      completionTokens,
+      applied: withSettings.applied,
+      answer: content.trim().slice(0, 40),
+    };
   } finally {
-    pool.release(account);
+    releaseOnce();
   }
-  pool.markSuccess(account, undefined);
-  return {
-    modelId: model.id,
-    firstTokenMs: firstTokenMs ?? (Date.now() - startedAt),
-    totalMs: Date.now() - startedAt,
-    reasoningTokens,
-    completionTokens,
-    applied: withSettings.applied,
-    answer: content.trim().slice(0, 40),
-  };
 }
 
 function publicConfig(config) {

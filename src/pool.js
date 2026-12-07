@@ -35,8 +35,8 @@ export class Pool extends EventEmitter {
         cooldownUntil: 0,
         // 上游声明的额度恢复时间，只用于展示，不作为封锁依据
         recoverAtMs: 0,
-        lastError: '',
-        lastErrorAt: 0,
+        lastError: account?.lastError || '',
+        lastErrorAt: account?.lastErrorAt || 0,
         lastUsedAt: 0,
         quotaByModel: { ...(account?.quotaByModel || {}) },
         credits: account?.credits,
@@ -51,9 +51,7 @@ export class Pool extends EventEmitter {
 
   reload() {
     this.store = loadAccounts();
-    const live = new Set(this.store.accounts.map((a) => a.id));
-    for (const id of [...this.runtime.keys()]) if (!live.has(id)) this.runtime.delete(id);
-    for (const account of this.store.accounts) this.#runtime(account.id);
+    this.reindex();
     return this.store;
   }
 
@@ -65,11 +63,15 @@ export class Pool extends EventEmitter {
     return this.#runtime(id);
   }
 
-  /** 为当前 store 里的每个账号补齐 runtime 条目。替换 store 之后必须调用。 */
+  /** 为当前 store 里的每个账号补齐 runtime 条目并同步持久化错误态。替换 store 之后必须调用。 */
   reindex() {
     const live = new Set(this.store.accounts.map((account) => account.id));
     for (const id of [...this.runtime.keys()]) if (!live.has(id)) this.runtime.delete(id);
-    for (const account of this.store.accounts) this.#runtime(account.id);
+    for (const account of this.store.accounts) {
+      const rt = this.#runtime(account.id);
+      rt.lastError = account.lastError || '';
+      rt.lastErrorAt = account.lastErrorAt || 0;
+    }
   }
 
   persist() {
@@ -173,6 +175,8 @@ export class Pool extends EventEmitter {
     rt.lastErrorAt = 0;
     rt.cooldownUntil = 0;
     rt.lastUsedAt = NOW();
+    account.lastError = '';
+    account.lastErrorAt = 0;
     account.stats = account.stats || { requests: 0, failures: 0, credits: 0 };
     account.stats.requests += 1;
     if (usage) {
@@ -212,6 +216,8 @@ export class Pool extends EventEmitter {
     rt.cooldownUntil = 0;
     // 上游给的恢复时间只用于展示（例如"额度 18:32 恢复"），不作为封锁依据
     rt.recoverAtMs = resetAtMs && resetAtMs > NOW() ? resetAtMs : 0;
+    account.lastError = rt.lastError;
+    account.lastErrorAt = rt.lastErrorAt;
     this.persist();
     this.emit('account-failed', {
       accountId: account.id,
@@ -226,14 +232,18 @@ export class Pool extends EventEmitter {
     rt.lastError = '';
     rt.lastErrorAt = 0;
     rt.cooldownUntil = 0;
+    account.lastError = '';
+    account.lastErrorAt = 0;
     this.persist();
   }
 
   /** 令牌续期做单飞：同一个号并发多个请求时只打一次续期接口。 */
-  async ensureFreshToken(account) {
+  async ensureFreshToken(account, { force = false, failedToken } = {}) {
     if (this.config.tokenRefresh === 'off') return account;
+    if (!account.refreshToken) return account;
+    if (failedToken && account.accessToken !== failedToken) return account;
     const expiring = account.expiresAtMs && account.expiresAtMs - this.config.refreshSkewMs < NOW();
-    if (!expiring || !account.refreshToken) return account;
+    if (!force && !expiring) return account;
     const existing = this.refreshing.get(account.id);
     if (existing) return existing;
     const task = (async () => {
@@ -248,6 +258,38 @@ export class Pool extends EventEmitter {
     })().finally(() => this.refreshing.delete(account.id));
     this.refreshing.set(account.id, task);
     return task;
+  }
+
+  /**
+   * 遇 HTTP 401 时强制刷新一次令牌并用原账号重试，避免本地 expiresAtMs 未到期但上游提前吊销导致的假死。
+   */
+  async #callWithAuthRetry(account, invoke) {
+    await this.ensureFreshToken(account);
+    let result = await invoke(account);
+    if (result && result.ok === false && result.status === 401 && account.refreshToken && this.config.tokenRefresh !== 'off') {
+      const failedToken = account.accessToken;
+      await this.ensureFreshToken(account, { force: true, failedToken });
+      result = await invoke(account);
+    }
+    return result;
+  }
+
+  async #fetchCreditsWithRetry(account) {
+    if (typeof this.upstream.fetchCreditsResult === 'function') {
+      return this.#callWithAuthRetry(account, (acc) => this.upstream.fetchCreditsResult(acc));
+    }
+    await this.ensureFreshToken(account);
+    const data = await this.upstream.fetchCredits(account);
+    return data !== undefined ? { ok: true, data } : { ok: false, status: 0, message: '上游没有返回余额数据' };
+  }
+
+  async #fetchCheckinWithRetry(account) {
+    if (typeof this.upstream.fetchCheckinResult === 'function') {
+      return this.#callWithAuthRetry(account, (acc) => this.upstream.fetchCheckinResult(acc));
+    }
+    await this.ensureFreshToken(account);
+    const data = await this.upstream.fetchCheckin(account);
+    return data !== undefined ? { ok: true, data } : { ok: false, status: 0, message: '上游没有返回签到状态' };
   }
 
   /**
@@ -376,8 +418,16 @@ export class Pool extends EventEmitter {
     const failures = [];
     for (const account of accounts) {
       try {
-        await this.ensureFreshToken(account);
-        const models = await this.upstream.fetchCatalog(account);
+        const res = await this.#callWithAuthRetry(account, async (acc) => {
+          try {
+            return { ok: true, data: await this.upstream.fetchCatalog(acc) };
+          } catch (error) {
+            const status = error?.status ?? Number(error?.message?.match(/HTTP (\d{3})/)?.[1] || 0);
+            return { ok: false, status, error };
+          }
+        });
+        if (!res.ok) throw res.error;
+        const models = res.data;
         this.catalogAt = NOW();
         this.catalog = models;
         this.catalogAccountId = account.id;
@@ -436,43 +486,88 @@ export class Pool extends EventEmitter {
   async checkin(accountId) {
     const account = this.get(accountId);
     if (!account) throw new Error('账号不存在');
-    await this.ensureFreshToken(account);
-    const result = await this.upstream.checkin(account);
-    if (!result.ok) return result;
+    let result;
+    try {
+      result = await this.#callWithAuthRetry(account, (acc) => this.upstream.checkin(acc));
+    } catch (error) {
+      const msg = `令牌已失效且自动续期失败（请刷新或重新登录）：${error.message}`;
+      this.markFailure(account, { kind: 'auth', retryable: false }, msg);
+      return { ok: false, status: 401, needsRelogin: true, message: msg };
+    }
+    if (!result.ok) {
+      const kind = result.status === 401 || result.status === 403 ? 'auth' : 'server';
+      const msg = result.status === 401 && !account.refreshToken
+        ? `${result.message}（缺少 refreshToken，请重新登录）`
+        : result.message;
+      this.markFailure(account, { kind, retryable: false }, msg);
+      return { ...result, message: msg };
+    }
     // 回查状态：这是"签到之后到底算不算数"的唯一可信来源
-    const status = await this.upstream.fetchCheckin(account);
+    let status;
+    try {
+      const statusRes = await this.#fetchCheckinWithRetry(account);
+      if (statusRes.ok) status = statusRes.data;
+    } catch { /* 回查失败不覆盖已成功的签到结果 */ }
     const rt = this.#runtime(account.id);
     if (status) {
       rt.checkin = status;
       account.checkin = status;
-      rt.lastSyncedAt = NOW();
-      account.lastSyncedAt = rt.lastSyncedAt;
     }
-    this.persist();
+    rt.lastSyncedAt = NOW();
+    account.lastSyncedAt = rt.lastSyncedAt;
+    // 签到成功说明账号凭据与计费通道可用，同步清除残留的旧失败状态并落盘
+    this.clearError(account);
     return { ...result, status: status ?? undefined };
   }
 
   async syncAccountUsage(accountId) {
     const account = this.get(accountId);
     if (!account) throw new Error('账号不存在');
-    await this.ensureFreshToken(account);
-    const [credits, checkin] = await Promise.all([
-      this.upstream.fetchCredits(account),
-      this.upstream.fetchCheckin(account),
-    ]);
-    const rt = this.#runtime(account.id);
-    if (credits) {
-      rt.credits = credits;
-      account.credits = credits;
+    let creditsRes;
+    let checkinRes;
+    try {
+      await this.ensureFreshToken(account);
+      [creditsRes, checkinRes] = await Promise.all([
+        this.#fetchCreditsWithRetry(account),
+        this.#fetchCheckinWithRetry(account),
+      ]);
+    } catch (error) {
+      const msg = `令牌续期失败（请重新登录）：${error.message}`;
+      this.markFailure(account, { kind: 'auth', retryable: false }, msg);
+      throw new Error(msg);
     }
-    if (checkin) {
-      rt.checkin = checkin;
-      account.checkin = checkin;
+    const rt = this.#runtime(account.id);
+    const errors = [];
+    if (creditsRes.ok) {
+      rt.credits = creditsRes.data;
+      account.credits = creditsRes.data;
+    } else if (creditsRes.message) {
+      errors.push(`余额：${creditsRes.message}`);
+    }
+    if (checkinRes.ok) {
+      rt.checkin = checkinRes.data;
+      account.checkin = checkinRes.data;
+    } else if (checkinRes.message) {
+      errors.push(`签到：${checkinRes.message}`);
+    }
+    if (!creditsRes.ok && !checkinRes.ok) {
+      const status = creditsRes.status === 401 || checkinRes.status === 401
+        ? 401
+        : (checkinRes.status || creditsRes.status || 0);
+      const msg = errors.join('；') || '刷新账号状态失败';
+      if (status === 401 || status === 403) {
+        this.markFailure(account, { kind: 'auth', retryable: false }, msg);
+      }
+      throw new Error(msg);
     }
     rt.lastSyncedAt = NOW();
     account.lastSyncedAt = rt.lastSyncedAt;
     this.persist();
-    return { credits, checkin };
+    return {
+      credits: creditsRes.ok ? creditsRes.data : undefined,
+      checkin: checkinRes.ok ? checkinRes.data : undefined,
+      ...(errors.length > 0 ? { errors } : {}),
+    };
   }
 
   close() {

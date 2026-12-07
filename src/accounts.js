@@ -340,7 +340,11 @@ export function mergeScanned(store, scanned, now = Date.now()) {
       fileMtimeMs: record.fileMtimeMs || existing.fileMtimeMs,
       updatedAt: now,
     });
-    if (before !== existing.accessToken) updated += 1;
+    if (before !== existing.accessToken) {
+      existing.lastError = '';
+      existing.lastErrorAt = 0;
+      updated += 1;
+    }
   }
   return { store: { version: 1, accounts: [...byId.values()] }, added, updated };
 }

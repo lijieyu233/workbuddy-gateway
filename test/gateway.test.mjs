@@ -426,6 +426,80 @@ test('网络面：鉴权、模型列表、网关开关', async (t) => {
     body: JSON.stringify({ model: 'deepseek-v4.1-flash', input: 'hi' }),
   });
   assert.equal(translated.status, 503);
+});
 
-  rmSync(workdir, { recursive: true, force: true });
+test('ChatBridge 遇 401 原地强刷重试，且请求级 11128 不污染账号错误状态', async () => {
+  try {
+    const { ChatBridge } = bridgeModule;
+    const config = normalizeConfig({ port: 0, autoRotate: true });
+    const pool = new Pool(config);
+    pool.catalog = [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash' }];
+    pool.store.accounts = [{
+      id: 'c0000001',
+      uid: 'u1',
+      nickname: '单号测试',
+      domain: 'www.workbuddy.cn',
+      accessToken: 'revoked-token',
+      refreshToken: 'valid-refresh',
+      expiresAtMs: Date.now() + 86_400_000,
+      accountType: 'personal',
+      stats: { requests: 0, failures: 0, credits: 0 },
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    }];
+    pool.reindex();
+
+    let refreshCalls = 0;
+    let mode = 'auth-401';
+    pool.upstream = new upstreamModule.Upstream({
+      fetchImpl: async (url, init) => {
+        if (url.endsWith('/v2/plugin/auth/token/refresh')) {
+          refreshCalls += 1;
+          return {
+            ok: true,
+            status: 200,
+            text: async () => JSON.stringify({ code: 0, data: { accessToken: 'new-token', refreshToken: 'valid-refresh-2', expiresIn: 3600 } }),
+          };
+        }
+        if (mode === 'auth-401' && init.headers.Authorization === 'Bearer revoked-token') {
+          return { ok: false, status: 401, text: async () => '<html><title>401 Authorization Required</title></html>' };
+        }
+        if (mode === 'gate-11128') {
+          return {
+            ok: false,
+            status: 400,
+            text: async () => JSON.stringify({ code: 11128, msg: 'Illegal API invocation from an unapproved channel' }),
+          };
+        }
+        const sse = [
+          'data: {"id":"1","choices":[{"delta":{"content":"好"}}]}\n\n',
+          'data: [DONE]\n\n',
+        ].join('');
+        return {
+          ok: true,
+          status: 200,
+          body: new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode(sse));
+              c.close();
+            },
+          }),
+        };
+      },
+    });
+
+    const bridge = new ChatBridge({ pool, config, log: { push() {} } });
+    const okRes = await bridge.chat({ body: { model: 'deepseek-v4.1-flash', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+    assert.equal(okRes.status, 200);
+    assert.equal(refreshCalls, 1);
+    assert.equal(pool.get('c0000001').accessToken, 'new-token');
+    assert.equal(pool.runtimeOf('c0000001').lastError, '');
+
+    mode = 'gate-11128';
+    const gateRes = await bridge.chat({ body: { model: 'deepseek-v4.1-flash', stream: false, messages: [{ role: 'user', content: 'hi' }] } });
+    assert.equal(gateRes.status, 400);
+    assert.equal(pool.runtimeOf('c0000001').lastError, '', '请求级 11128 不应污染健康账号的 lastError');
+  } finally {
+    rmSync(workdir, { recursive: true, force: true });
+  }
 });

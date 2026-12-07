@@ -1885,9 +1885,15 @@ $('btn-refresh-credits').addEventListener('click', async (e) => {
   btn.disabled = true;
   btn.classList.add('spinning');
   try {
-    await refreshCheckin({ force: true });
+    const res = await refreshCheckin({ force: true });
     await refresh();
-    toast('已刷新账号余额与签到状态');
+    const failed = (res?.results || []).filter((item) => !item.ok);
+    if (failed.length > 0) {
+      const detail = failed.map((item) => `${item.nickname || item.id}: ${item.reason || '失败'}`).slice(0, 2).join('；');
+      toast(`部分账号刷新失败（${detail}）`, true);
+    } else {
+      toast('已刷新账号余额与签到状态');
+    }
   } catch (err) {
     toast(err.message || '刷新失败', true);
   } finally {
@@ -2453,16 +2459,23 @@ async function refresh() {
   render();
 }
 
+function isTodayCheckin(ci) {
+  if (!ci || typeof ci !== 'object' || !ci.checkedAt) return false;
+  return new Date(ci.checkedAt).toDateString() === new Date().toDateString();
+}
+
 async function refreshCheckin({ force = false } = {}) {
-  if (!state?.accounts?.length) return;
-  if (!force && !state.accounts.some((a) => a.checkin === undefined || a.checkin === null)) return;
+  if (!state?.accounts?.length) return undefined;
+  if (!force && state.accounts.every((a) => isTodayCheckin(a.checkin))) return undefined;
   try {
-    await api('/api/checkin/refresh', { method: 'POST', body: '{}' });
+    const res = await api('/api/checkin/refresh', { method: 'POST', body: '{}' });
     renderModels._sig = undefined;
     state = await api('/api/state');
     render();
+    return res;
   } catch (err) {
     if (force) throw err;
+    return undefined;
   }
 }
 
@@ -2556,7 +2569,7 @@ $('accounts-body').addEventListener('click', async (e) => {
       const p = [];
       if (r.credits) p.push(`积分 ${r.credits.remaining}`);
       if (r.checkin?.today_checked_in !== undefined) p.push(r.checkin.today_checked_in ? `已签 ${r.checkin.streak_days ?? ''} 天` : '未签到');
-      toast(r.refreshed === false ? `已清错误，但刷新失败：${r.refreshError}` : `已刷新${p.length ? '：' + p.join(' · ') : ''}`, r.refreshed === false);
+      toast(r.refreshed === false ? `刷新失败：${r.refreshError}` : `已刷新${p.length ? '：' + p.join(' · ') : ''}`, r.refreshed === false);
     } catch (err) { toast(err.message, true); }
     reset.disabled = false; refresh().catch(() => {}); return;
   }

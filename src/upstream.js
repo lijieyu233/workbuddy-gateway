@@ -96,9 +96,11 @@ export function refreshHeaders(account) {
 
 export function billingHeaders(account) {
   const headers = {
+    ...commonHeaders(account),
     Authorization: `Bearer ${account.accessToken}`,
     Accept: 'application/json',
     'Content-Type': 'application/json',
+    'X-Product': 'SaaS',
   };
   if (account.uid) headers['X-User-Id'] = account.uid;
   if (account.enterpriseId) {
@@ -399,7 +401,10 @@ export class Upstream {
     let payload;
     try { payload = JSON.parse(text); } catch { payload = undefined; }
     if (!response.ok || !payload || payload.code !== 0) {
-      throw new Error(`令牌续期失败：HTTP ${response.status} ${payload?.msg || text.slice(0, 200)}`);
+      const detail = payload?.msg || payload?.message || explainFailure(response.status, text).msg;
+      const err = new Error(`令牌续期失败：HTTP ${response.status} ${detail}`.trim());
+      err.status = response.status;
+      throw err;
     }
     const data = payload.data || {};
     if (typeof data.accessToken !== 'string' || data.accessToken === '') {
@@ -431,15 +436,19 @@ export class Upstream {
       },
       signal: AbortSignal.timeout(30_000),
     });
-    if (!response.ok) throw new Error(`模型目录读取失败：HTTP ${response.status}`);
+    if (!response.ok) {
+      const err = new Error(`模型目录读取失败：HTTP ${response.status}`);
+      err.status = response.status;
+      throw err;
+    }
     const payload = await response.json();
     const models = payload?.data?.models ?? payload?.models ?? [];
     return models.map(normalizeCatalogModel).filter((model) => typeof model.id === 'string' && model.id !== '');
   }
 
 
-/** 积分余额（个人版），失败返回 undefined 而不是编造一个数。 */
-  async fetchCredits(account) {
+  /** 积分余额（个人版），返回带状态的结果供调用方识别 401 并自动续期。 */
+  async fetchCreditsResult(account) {
     try {
       const response = await this.#fetch(`${billingBase(account)}/v2/billing/meter/get-user-resource`, {
         method: 'POST',
@@ -447,10 +456,20 @@ export class Upstream {
         body: JSON.stringify({ PageNumber: 1 }),
         signal: AbortSignal.timeout(20_000),
       });
-      if (!response.ok) return undefined;
-      const payload = await response.json();
+      const text = await response.text();
+      let payload;
+      try { payload = JSON.parse(text); } catch { payload = undefined; }
+      if (!response.ok) {
+        const message = payload?.msg || payload?.message || explainFailure(response.status, text).msg || `HTTP ${response.status}`;
+        return { ok: false, status: response.status, code: payload?.code, message };
+      }
+      if (typeof payload?.code === 'number' && payload.code !== 0) {
+        return { ok: false, status: response.status, code: payload.code, message: payload.msg || `code ${payload.code}` };
+      }
       const accounts = payload?.data?.Response?.Data?.Accounts;
-      if (!Array.isArray(accounts)) return undefined;
+      if (!Array.isArray(accounts)) {
+        return { ok: false, status: response.status, code: payload?.code, message: '上游未返回余额数据' };
+      }
       let remaining = 0;
       let size = 0;
       let counted = 0;
@@ -462,11 +481,19 @@ export class Upstream {
         if (Number.isFinite(remain)) { remaining += remain; counted += 1; }
         if (Number.isFinite(total)) size += total;
       }
-      if (counted === 0) return undefined;
-      return { remaining: +remaining.toFixed(4), size: +size.toFixed(4), packs: counted };
-    } catch {
-      return undefined;
+      if (counted === 0) {
+        return { ok: false, status: response.status, code: payload?.code, message: '上游余额数据为空' };
+      }
+      return { ok: true, data: { remaining: +remaining.toFixed(4), size: +size.toFixed(4), packs: counted } };
+    } catch (error) {
+      return { ok: false, status: 0, message: `网络错误：${error.message}` };
     }
+  }
+
+/** 积分余额（个人版），失败返回 undefined 而不是编造一个数。 */
+  async fetchCredits(account) {
+    const result = await this.fetchCreditsResult(account);
+    return result.ok ? result.data : undefined;
   }
 
   /**
@@ -498,7 +525,7 @@ export class Upstream {
           ok: false,
           status: response.status,
           code,
-          message: payload?.msg || text.slice(0, 200) || `HTTP ${response.status}`,
+          message: payload?.msg || payload?.message || explainFailure(response.status, text).msg || `HTTP ${response.status}`,
         };
       }
       const data = payload?.data || {};
@@ -518,6 +545,48 @@ export class Upstream {
     }
   }
 
+  /** 查签到状态（带详细状态码与错误消息，供池层识别 401 并自动续期）。 */
+  async fetchCheckinResult(account) {
+    try {
+      const response = await this.#fetch(`${billingBase(account)}/v2/billing/meter/checkin-activity-status`, {
+        method: 'POST',
+        headers: billingHeaders(account),
+        body: '{}',
+        signal: AbortSignal.timeout(20_000),
+      });
+      const text = await response.text();
+      let payload;
+      try { payload = JSON.parse(text); } catch { payload = undefined; }
+      if (!response.ok) {
+        const message = payload?.msg || payload?.message || explainFailure(response.status, text).msg || `HTTP ${response.status}`;
+        return { ok: false, status: response.status, code: payload?.code, message };
+      }
+      if (typeof payload?.code === 'number' && payload.code !== 0) {
+        return { ok: false, status: response.status, code: payload.code, message: payload.msg || `code ${payload.code}` };
+      }
+      const data = payload?.data;
+      if (!data || typeof data !== 'object') {
+        return { ok: false, status: response.status, code: payload?.code, message: '上游未返回签到状态' };
+      }
+      return {
+        ok: true,
+        data: {
+          today_checked_in: data.today_checked_in === true,
+          streak_days: Number.isFinite(data.streak_days) ? data.streak_days : null,
+          daily_credit: Number.isFinite(data.daily_credit) ? data.daily_credit : null,
+          today_credit: Number.isFinite(data.today_credit) ? data.today_credit : null,
+          is_streak_day: data.is_streak_day === true,
+          next_streak_day: Number.isFinite(data.next_streak_day) ? data.next_streak_day : null,
+          streak_bonus_credit: Number.isFinite(data.streak_bonus_credit) ? data.streak_bonus_credit : null,
+          active: data.active === true,
+          checkedAt: Date.now(),
+        },
+      };
+    } catch (error) {
+      return { ok: false, status: 0, message: `网络错误：${error.message}` };
+    }
+  }
+
   /**
    * 查签到状态（只读，不会替你签到）。
    *
@@ -527,31 +596,8 @@ export class Upstream {
    * 字段全部按上游原名保留，不加不减。
    */
   async fetchCheckin(account) {
-    try {
-      const response = await this.#fetch(`${billingBase(account)}/v2/billing/meter/checkin-activity-status`, {
-        method: 'POST',
-        headers: billingHeaders(account),
-        body: '{}',
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (!response.ok) return undefined;
-      const payload = await response.json();
-      const data = payload?.data;
-      if (!data || typeof data !== 'object') return undefined;
-      return {
-        today_checked_in: data.today_checked_in === true,
-        streak_days: Number.isFinite(data.streak_days) ? data.streak_days : null,
-        daily_credit: Number.isFinite(data.daily_credit) ? data.daily_credit : null,
-        today_credit: Number.isFinite(data.today_credit) ? data.today_credit : null,
-        is_streak_day: data.is_streak_day === true,
-        next_streak_day: Number.isFinite(data.next_streak_day) ? data.next_streak_day : null,
-        streak_bonus_credit: Number.isFinite(data.streak_bonus_credit) ? data.streak_bonus_credit : null,
-        active: data.active === true,
-        checkedAt: Date.now(),
-      };
-    } catch {
-      return undefined;
-    }
+    const result = await this.fetchCheckinResult(account);
+    return result.ok ? result.data : undefined;
   }
 }
 
