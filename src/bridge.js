@@ -260,16 +260,39 @@ export class ChatBridge {
    */
   async *#streamOut({ upstream, account, requestId, model, startedAt, apiKeyEntry, signal, releaseOnce }) {
     let usage;
+    let sawFinishReason = false;
+    let sawToolCalls = false;
+    let lastCreated;
+    let lastModel;
     try {
       for await (const event of readChunks(upstream.response.body, signal)) {
         if (event.done) break;
         const chunk = normalizeChunk(event.data, requestId, model);
         if (!chunk) continue;
         if (chunk.usage) usage = chunk.usage;
+        if (typeof chunk.created === 'number') lastCreated = chunk.created;
+        if (typeof chunk.model === 'string' && chunk.model !== '') lastModel = chunk.model;
+        for (const choice of chunk.choices || []) {
+          if (typeof choice.finish_reason === 'string' && choice.finish_reason !== '') {
+            sawFinishReason = true;
+          }
+          if (Array.isArray(choice.delta?.tool_calls) && choice.delta.tool_calls.length > 0) {
+            sawToolCalls = true;
+          }
+        }
         // 所有 chunk 统一用网关自己的 id：上游最后一块会带一次上游 id，
         // 客户端按 id 归并流时会把它当成另一条响应。
         chunk.id = requestId;
         yield `data: ${JSON.stringify(chunk)}\n\n`;
+      }
+      if (!sawFinishReason && !signal?.aborted) {
+        yield `data: ${JSON.stringify({
+          id: requestId,
+          object: 'chat.completion.chunk',
+          created: lastCreated || Math.floor(Date.now() / 1000),
+          model: model || lastModel,
+          choices: [{ index: 0, delta: {}, finish_reason: sawToolCalls ? 'tool_calls' : 'stop' }],
+        })}\n\n`;
       }
       yield 'data: [DONE]\n\n';
       this.pool.markSuccess(account, usage);
@@ -553,7 +576,7 @@ export function normalizeChunk(chunk, fallbackId, fallbackModel) {
     for (const key of Object.keys(clean)) if (clean[key] === undefined) delete clean[key];
     return {
       index: choice.index ?? 0,
-      delta: Object.keys(clean).length > 0 ? clean : { content: '' },
+      delta: Object.keys(clean).length > 0 ? clean : (choice.finish_reason ? {} : { content: '' }),
       finish_reason: choice.finish_reason || null,
     };
   }) : [];

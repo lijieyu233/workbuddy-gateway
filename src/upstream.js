@@ -198,7 +198,18 @@ export function shapeChatBody(body, { dense = false } = {}) {
     ensureSystemHead(obj.messages);
   }
   normalizeToolChoice(obj);
+  normalizeTools(obj);
   delete obj.stream_options;
+  delete obj.store;
+  delete obj.service_tier;
+  delete obj.metadata;
+  delete obj.parallel_tool_calls;
+  if ('max_completion_tokens' in obj) {
+    if (obj.max_tokens == null && obj.max_completion_tokens != null) {
+      obj.max_tokens = obj.max_completion_tokens;
+    }
+    delete obj.max_completion_tokens;
+  }
   return obj;
 }
 
@@ -264,6 +275,30 @@ export function normalizeToolChoice(obj) {
     return obj;
   }
   delete obj.tool_choice;
+  return obj;
+}
+
+/**
+ * 规范化 tools 数组：
+ *   - 空数组直接删除（部分模型对空 tools 报 400）；
+ *   - 剔除 function 定义里的 strict 字段（如 DSH pi-ai 默认附带的 strict: false），保留 name/description/parameters。
+ */
+export function normalizeTools(obj) {
+  if (!Array.isArray(obj.tools)) return obj;
+  if (obj.tools.length === 0) {
+    delete obj.tools;
+    return obj;
+  }
+  obj.tools = obj.tools.map((tool) => {
+    if (!tool || typeof tool !== 'object') return tool;
+    const copy = { ...tool };
+    if (copy.type === 'function' && copy.function && typeof copy.function === 'object' && 'strict' in copy.function) {
+      const fn = { ...copy.function };
+      delete fn.strict;
+      copy.function = fn;
+    }
+    return copy;
+  });
   return obj;
 }
 

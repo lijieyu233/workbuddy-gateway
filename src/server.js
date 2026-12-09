@@ -301,25 +301,60 @@ export function responsesToChat(body) {
   };
   if (typeof body?.max_output_tokens === 'number') out.max_tokens = body.max_output_tokens;
   if (typeof body?.temperature === 'number') out.temperature = body.temperature;
+  if (Array.isArray(body?.tools) && body.tools.length > 0) {
+    const tools = body.tools.map((tool) => {
+      if (!tool || typeof tool !== 'object') return tool;
+      if (tool.type === 'function' && tool.function && typeof tool.function === 'object') {
+        return tool;
+      }
+      if (tool.type === 'function') {
+        const fn = { name: tool.name || '' };
+        if (tool.description !== undefined) fn.description = tool.description;
+        if (tool.parameters !== undefined) fn.parameters = tool.parameters;
+        return { type: 'function', function: fn };
+      }
+      return tool;
+    }).filter(Boolean);
+    if (tools.length > 0) out.tools = tools;
+  }
+  if (body?.tool_choice !== undefined) out.tool_choice = body.tool_choice;
+  if (typeof body?.reasoning?.effort === 'string' && body.reasoning.effort !== '') {
+    out.reasoning_effort = body.reasoning.effort;
+  }
   return out;
 }
 
 export function chatToResponses(completion) {
   const choice = completion?.choices?.[0] || {};
-  const text = choice.message?.content || '';
+  const text = typeof choice.message?.content === 'string' ? choice.message.content : '';
+  const toolCalls = Array.isArray(choice.message?.tool_calls) ? choice.message.tool_calls : [];
+  const output = [];
+  if (toolCalls.length === 0 || text !== '') {
+    output.push({
+      type: 'message',
+      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      role: 'assistant',
+      status: 'completed',
+      content: [{ type: 'output_text', text, annotations: [] }],
+    });
+  }
+  for (const call of toolCalls) {
+    output.push({
+      type: 'function_call',
+      id: `fc_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
+      call_id: call.id,
+      name: call.function?.name || '',
+      arguments: call.function?.arguments || '',
+      status: 'completed',
+    });
+  }
   return {
     id: `resp_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
     object: 'response',
     created_at: completion?.created || Math.floor(Date.now() / 1000),
     status: 'completed',
     model: completion?.model,
-    output: [{
-      type: 'message',
-      id: `msg_${randomUUID().replace(/-/g, '').slice(0, 24)}`,
-      role: 'assistant',
-      status: 'completed',
-      content: [{ type: 'output_text', text, annotations: [] }],
-    }],
+    output,
     usage: completion?.usage ? {
       input_tokens: completion.usage.prompt_tokens,
       output_tokens: completion.usage.completion_tokens,

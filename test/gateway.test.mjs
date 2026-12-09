@@ -11,8 +11,8 @@ process.env.WORKBUDDY_GATEWAY_HOME = workdir;
 
 const { normalizeConfig, ensureApiKey } = await import('../src/config.js');
 const { Pool } = await import('../src/pool.js');
-const { createGateway } = await import('../src/server.js');
-const { shapeChatBody, normalizeToolChoice, classifyUpstream, uuidv7, regionOf, chatBase } = await import('../src/upstream.js');
+const { createGateway, responsesToChat, chatToResponses } = await import('../src/server.js');
+const { shapeChatBody, normalizeToolChoice, normalizeTools, classifyUpstream, uuidv7, regionOf, chatBase } = await import('../src/upstream.js');
 const { parseAuthDocument, accountIdOf, mergeScanned } = await import('../src/accounts.js');
 const { sanitizeText, sanitizeMessages, splitIntoParts, breakBetweenSentences } = await import('../src/sanitize.js');
 const bridgeModule = await import('../src/bridge.js');
@@ -502,4 +502,248 @@ test('ChatBridge 遇 401 原地强刷重试，且请求级 11128 不污染账号
   } finally {
     rmSync(workdir, { recursive: true, force: true });
   }
+});
+
+test('协议整形：清理 OpenAI 扩展字段并映射 max_completion_tokens', () => {
+  const shaped = shapeChatBody({
+    model: 'deepseek-v4.1-flash',
+    messages: [{ role: 'user', content: 'hi' }],
+    store: false,
+    service_tier: 'auto',
+    metadata: { trace: '1' },
+    parallel_tool_calls: true,
+    max_completion_tokens: 2048,
+  });
+  assert.equal('store' in shaped, false);
+  assert.equal('service_tier' in shaped, false);
+  assert.equal('metadata' in shaped, false);
+  assert.equal('parallel_tool_calls' in shaped, false);
+  assert.equal('max_completion_tokens' in shaped, false);
+  assert.equal(shaped.max_tokens, 2048);
+
+  const keepMaxTokens = shapeChatBody({
+    model: 'deepseek-v4.1-flash',
+    messages: [{ role: 'user', content: 'hi' }],
+    max_tokens: 512,
+    max_completion_tokens: 2048,
+  });
+  assert.equal(keepMaxTokens.max_tokens, 512);
+  assert.equal('max_completion_tokens' in keepMaxTokens, false);
+});
+
+test('normalizeTools：删除空 tools 并剔除 function.strict', () => {
+  const emptyObj = { model: 'm', tools: [] };
+  normalizeTools(emptyObj);
+  assert.equal('tools' in emptyObj, false);
+
+  const inputTool = {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a file',
+      parameters: { type: 'object', properties: { path: { type: 'string' } } },
+      strict: false,
+    },
+  };
+  const shaped = shapeChatBody({
+    model: 'm',
+    messages: [{ role: 'user', content: 'hi' }],
+    tools: [inputTool],
+  });
+  assert.equal(shaped.tools.length, 1);
+  assert.equal('strict' in shaped.tools[0].function, false);
+  assert.equal(shaped.tools[0].function.name, 'read_file');
+  assert.equal(shaped.tools[0].function.description, 'Read a file');
+  assert.deepEqual(shaped.tools[0].function.parameters, inputTool.function.parameters);
+  assert.equal(inputTool.function.strict, false, '不应就地修改原传入对象');
+});
+
+test('流式规范化：normalizeChunk 终结块 delta 为空对象且缺失 finish_reason 时自动补发', async () => {
+  const { ChatBridge, normalizeChunk } = bridgeModule;
+
+  const finishChunk = normalizeChunk({
+    id: 'c1',
+    choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+  }, 'fallback-id', 'm');
+  assert.deepEqual(finishChunk.choices[0].delta, {});
+  assert.equal(finishChunk.choices[0].finish_reason, 'stop');
+
+  const emptyNonFinish = normalizeChunk({
+    id: 'c2',
+    choices: [{ index: 0, delta: {} }],
+  }, 'fallback-id', 'm');
+  assert.deepEqual(emptyNonFinish.choices[0].delta, { content: '' });
+
+  const runStream = async (sseLines, { abortAfterFirst = false } = {}) => {
+    const config = normalizeConfig({ port: 0 });
+    const pool = new Pool(config);
+    pool.catalog = [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' }];
+    pool.store.accounts = [{
+      id: 'c0000002', uid: 'u2', nickname: '流式测试', domain: 'www.workbuddy.cn',
+      accessToken: 'tok', refreshToken: '', expiresAtMs: Date.now() + 86_400_000,
+      accountType: 'personal', stats: { requests: 0, failures: 0, credits: 0 },
+      createdAt: Date.now(), updatedAt: Date.now(),
+    }];
+    pool.reindex();
+    pool.upstream = new upstreamModule.Upstream({
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        body: new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(sseLines.join('')));
+            c.close();
+          },
+        }),
+      }),
+    });
+    const controller = new AbortController();
+    const bridge = new ChatBridge({ pool, config, log: { push() {} } });
+    const res = await bridge.chat(
+      { body: { model: 'deepseek-v4.1-flash', stream: true, messages: [{ role: 'user', content: 'hi' }] } },
+      { signal: controller.signal },
+    );
+    const events = [];
+    for await (const chunkText of res.body) {
+      events.push(chunkText);
+      if (abortAfterFirst) controller.abort();
+    }
+    return events;
+  };
+
+  // 1) 无 finish_reason 的纯文本流：应补发 finish_reason: 'stop'
+  const textEvents = await runStream([
+    'data: {"id":"up1","created":1700000000,"choices":[{"delta":{"content":"你好"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]);
+  const textPayloads = textEvents.filter((e) => !e.includes('[DONE]')).map((e) => JSON.parse(e.slice(6)));
+  assert.equal(textPayloads.length, 2);
+  assert.deepEqual(textPayloads[1].choices, [{ index: 0, delta: {}, finish_reason: 'stop' }]);
+  assert.equal(textPayloads[1].id, textPayloads[0].id);
+  assert.equal(textPayloads[1].object, 'chat.completion.chunk');
+  assert.equal(textPayloads[1].model, 'deepseek-v4.1-flash');
+
+  // 2) 无 finish_reason 的 tool_calls 流：应补发 finish_reason: 'tool_calls'
+  const toolEvents = await runStream([
+    'data: {"id":"up2","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"ping","arguments":"{}"}}]}}]}\n\n',
+    'data: [DONE]\n\n',
+  ]);
+  const toolPayloads = toolEvents.filter((e) => !e.includes('[DONE]')).map((e) => JSON.parse(e.slice(6)));
+  assert.equal(toolPayloads.length, 2);
+  assert.deepEqual(toolPayloads[1].choices, [{ index: 0, delta: {}, finish_reason: 'tool_calls' }]);
+
+  // 3) 上游已发 finish_reason：绝不重复补发
+  const existingEvents = await runStream([
+    'data: {"id":"up3","choices":[{"delta":{"content":"ok"}}]}\n\n',
+    'data: {"id":"up3","choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+    'data: [DONE]\n\n',
+  ]);
+  const existingPayloads = existingEvents.filter((e) => !e.includes('[DONE]')).map((e) => JSON.parse(e.slice(6)));
+  assert.equal(existingPayloads.length, 2);
+  assert.equal(existingPayloads[1].choices[0].finish_reason, 'stop');
+
+  // 4) 客户端主动 abort 时不补发 finish_reason
+  const abortedEvents = await runStream([
+    'data: {"id":"up4","choices":[{"delta":{"content":"part1"}}]}\n\n',
+    'data: {"id":"up4","choices":[{"delta":{"content":"part2"}}]}\n\n',
+    'data: [DONE]\n\n',
+  ], { abortAfterFirst: true });
+  const abortedPayloads = abortedEvents.filter((e) => !e.includes('[DONE]')).map((e) => JSON.parse(e.slice(6)));
+  assert.equal(abortedPayloads.every((p) => p.choices[0].finish_reason === null), true);
+});
+
+test('/v1/responses 参数与工具转换：tools / tool_choice / reasoning / function_call', () => {
+  const chatReq = responsesToChat({
+    model: 'deepseek-v4.1-flash',
+    instructions: 'be concise',
+    input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'check weather' }] }],
+    max_output_tokens: 300,
+    temperature: 0.2,
+    reasoning: { effort: 'high' },
+    tool_choice: 'auto',
+    tools: [
+      {
+        type: 'function',
+        name: 'get_weather',
+        description: 'Get weather',
+        parameters: { type: 'object', properties: { city: { type: 'string' } } },
+      },
+      {
+        type: 'function',
+        function: {
+          name: 'get_time',
+          description: 'Get time',
+          parameters: { type: 'object', properties: {} },
+        },
+      },
+    ],
+  });
+  assert.equal(chatReq.max_tokens, 300);
+  assert.equal(chatReq.temperature, 0.2);
+  assert.equal(chatReq.reasoning_effort, 'high');
+  assert.equal(chatReq.tool_choice, 'auto');
+  assert.deepEqual(chatReq.tools, [
+    {
+      type: 'function',
+      function: {
+        name: 'get_weather',
+        description: 'Get weather',
+        parameters: { type: 'object', properties: { city: { type: 'string' } } },
+      },
+    },
+    {
+      type: 'function',
+      function: {
+        name: 'get_time',
+        description: 'Get time',
+        parameters: { type: 'object', properties: {} },
+      },
+    },
+  ]);
+
+  const textOnly = chatToResponses({
+    model: 'deepseek-v4.1-flash',
+    created: 1700000001,
+    choices: [{ message: { role: 'assistant', content: 'hello' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+  });
+  assert.equal(textOnly.output.length, 1);
+  assert.equal(textOnly.output[0].type, 'message');
+  assert.equal(textOnly.output[0].content[0].text, 'hello');
+
+  const toolOnly = chatToResponses({
+    model: 'deepseek-v4.1-flash',
+    created: 1700000002,
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{ id: 'call_abc', type: 'function', function: { name: 'get_weather', arguments: '{"city":"SZ"}' } }],
+      },
+      finish_reason: 'tool_calls',
+    }],
+  });
+  assert.equal(toolOnly.output.length, 1);
+  assert.equal(toolOnly.output[0].type, 'function_call');
+  assert.match(toolOnly.output[0].id, /^fc_/);
+  assert.equal(toolOnly.output[0].call_id, 'call_abc');
+  assert.equal(toolOnly.output[0].name, 'get_weather');
+  assert.equal(toolOnly.output[0].arguments, '{"city":"SZ"}');
+  assert.equal(toolOnly.output[0].status, 'completed');
+
+  const textAndTool = chatToResponses({
+    model: 'deepseek-v4.1-flash',
+    choices: [{
+      message: {
+        role: 'assistant',
+        content: 'Calling tool',
+        tool_calls: [{ id: 'call_xyz', type: 'function', function: { name: 'get_time', arguments: '{}' } }],
+      },
+    }],
+  });
+  assert.equal(textAndTool.output.length, 2);
+  assert.equal(textAndTool.output[0].type, 'message');
+  assert.equal(textAndTool.output[0].content[0].text, 'Calling tool');
+  assert.equal(textAndTool.output[1].type, 'function_call');
+  assert.equal(textAndTool.output[1].call_id, 'call_xyz');
 });
