@@ -707,6 +707,30 @@
     font-family: var(--font-mono); font-variant-numeric: tabular-nums;
     font-size: 11px; opacity: .8;
   }
+  .raw-toggle {
+    display: inline-flex; align-items: center; gap: 7px;
+    min-height: 30px; padding: 4px 10px 4px 8px; border-radius: 8px;
+    background: var(--bg-input); border: 1px solid var(--hairline);
+    color: var(--text); font-size: 12px; font-weight: 500;
+  }
+  .raw-toggle:hover:not(:disabled) {
+    background: var(--bg-tile-hover); color: var(--text-bright); border-color: var(--border-strong);
+  }
+  .raw-toggle.sel {
+    background: var(--accent-soft); border-color: var(--accent-line);
+    color: var(--accent); font-weight: 600;
+  }
+  .raw-switch {
+    position: relative; width: 26px; height: 15px; border-radius: 99px; flex: none;
+    background: var(--border-strong); transition: background-color .16s ease;
+  }
+  .raw-switch i {
+    position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%;
+    background: var(--bg-tile); box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
+    transition: transform .16s ease;
+  }
+  .raw-toggle.sel .raw-switch { background: var(--accent); }
+  .raw-toggle.sel .raw-switch i { transform: translateX(11px); background: var(--on-accent); }
 
   /* ---------------- 三级按钮系统 ---------------- */
   button {
@@ -1413,7 +1437,7 @@
     <section class="view" data-view="models">
       <div class="view-head">
         <h1 class="view-title">模型目录</h1>
-        <span class="view-desc">按厂商家族归类；仅勾选的模型会对外暴露于 /v1/models</span>
+        <span class="view-desc">默认仅展示客户端对话模型，按厂商家族归类；仅勾选的模型对外暴露于 /v1/models</span>
       </div>
 
       <div class="toolbar">
@@ -1427,16 +1451,21 @@
           <button type="button" data-filter="on">已启用</button>
           <button type="button" data-filter="off">未启用</button>
         </div>
+        <button type="button" class="raw-toggle" id="toggle-all-models" aria-pressed="false" title="切换是否显示内部、补全、生图/视频、历史与废弃等全部原始模型">
+          <span class="raw-switch" aria-hidden="true"><i></i></span>
+          <span>显示全部原始模型</span>
+          <span class="pill-cnt" id="raw-models-cnt"></span>
+        </button>
         <span class="dim tabular" style="font-size:12.5px" id="catalog-at"></span>
         <span class="grow"></span>
         <button type="button" class="sm" id="btn-catalog-2">刷新目录</button>
-        <button type="button" class="sm" id="btn-enable-all">全部启用</button>
+        <button type="button" class="sm" id="btn-enable-all" title="仅批量启用客户端可见对话模型">全部启用</button>
         <button type="button" class="sm" id="btn-disable-all">全部停用</button>
       </div>
 
       <div class="filter-bar" id="model-family-filter" aria-label="厂商家族过滤" hidden></div>
       <div id="models-list"></div>
-      <p class="note">只有勾选的模型会出现在 <code>/v1/models</code> 里。思考档位的改动会写进真实请求。</p>
+      <p class="note">只有勾选的模型会出现在 <code>/v1/models</code> 里；未手动勾选时仅兜底暴露客户端对话模型。思考档位的改动会写进真实请求。</p>
     </section>
 
     <!-- ============ 请求记录 ============ -->
@@ -1568,6 +1597,8 @@ let addrMode = 'local';
 let modelFilter = 'all';
 /** 模型厂商家族筛选 */
 let modelFamily = 'all';
+/** 是否展开全部原始模型（默认仅显示客户端可见对话模型） */
+let showAllModels = false;
 /** Quick Connect 当前片段类型 */
 let qcKind = 'curl';
 /** 日志结果筛选：all 全部 / ok 成功 / err 失败 */
@@ -1755,7 +1786,8 @@ function getCurrentBaseUrl() {
 function getSuggestedModelId() {
   const models = state?.catalog?.models || [];
   const enabled = models.find((m) => m.setting?.enabled);
-  return (enabled || models[0])?.id || 'your-model-id';
+  const visible = models.find(isClientVisibleModel);
+  return (enabled || visible || models[0])?.id || 'your-model-id';
 }
 
 function buildQuickConnectSnippet(kind, baseUrl, apiKey) {
@@ -1902,15 +1934,40 @@ $('btn-refresh-credits').addEventListener('click', async (e) => {
   }
 });
 
-/* ---------------- 模型厂商家族识别 ---------------- */
-const FAMILY_ORDER = ['Claude', 'GPT / OpenAI', 'Gemini', 'DeepSeek', 'Qwen', '其他'];
+/* ---------------- 模型可见性、分类徽标与厂商家族识别 ---------------- */
+function isClientVisibleModel(model) {
+  if (!model) return false;
+  if (typeof model.clientVisible === 'boolean') return model.clientVisible;
+  if (model.disabled === true) return false;
+  if (typeof model.category === 'string' && model.category !== 'chat') return false;
+  return true;
+}
+
+function categoryBadgeOf(model) {
+  const cat = model?.category;
+  if (cat === 'disabled' || model?.disabled === true) return { label: '废弃/停用', cls: 'err' };
+  if (cat === 'media') return { label: '生图/视频', cls: 'warn' };
+  if (cat === 'completion') return { label: '补全', cls: 'mute' };
+  if (cat === 'internal') return { label: '内部', cls: 'mute' };
+  if (model?.clientVisible === false) return { label: '历史', cls: 'mute' };
+  return null;
+}
+
+const FAMILY_ORDER = ['DeepSeek', 'Claude', 'GLM', 'MiniMax', 'Kimi', '混元', 'Qwen', 'GPT / OpenAI', 'Gemini', '其他'];
 function familyOfModel(model) {
-  const text = `${model?.id || ''} ${model?.name || ''}`;
-  if (/claude/i.test(text)) return 'Claude';
-  if (/\b(gpt|o1|o3|o4|chatgpt|openai)\b/i.test(text) || /^(gpt|o1|o3|o4)-/i.test(model?.id || '')) return 'GPT / OpenAI';
-  if (/gemini/i.test(text)) return 'Gemini';
-  if (/deepseek/i.test(text)) return 'DeepSeek';
-  if (/qwen|tongyi/i.test(text)) return 'Qwen';
+  const id = String(model?.id || '');
+  const name = String(model?.name || '');
+  const vendor = String(model?.vendor || '');
+  const text = `${id} ${name}`;
+  if (/deepseek/i.test(text) || /deepseek/i.test(vendor)) return 'DeepSeek';
+  if (/claude/i.test(text) || /anthropic/i.test(vendor)) return 'Claude';
+  if (/\bglm\b|glm[-_.\d]|zhipu|chatglm/i.test(text) || /zhipu|glm/i.test(vendor)) return 'GLM';
+  if (/minimax/i.test(text) || /minimax/i.test(vendor)) return 'MiniMax';
+  if (/kimi|moonshot/i.test(text) || /moonshot|kimi/i.test(vendor)) return 'Kimi';
+  if (/hunyuan|混元/i.test(text) || /^hy\d/i.test(id) || /^hy\d/i.test(name)) return '混元';
+  if (/qwen|tongyi|通义/i.test(text) || /qwen|alibaba/i.test(vendor)) return 'Qwen';
+  if (/\b(gpt|o1|o3|o4|chatgpt|openai)\b/i.test(text) || /^(gpt|o1|o3|o4)-/i.test(id) || /openai/i.test(vendor)) return 'GPT / OpenAI';
+  if (/gemini/i.test(text) || /google/i.test(vendor)) return 'Gemini';
   return '其他';
 }
 
@@ -1984,10 +2041,13 @@ function renderKpis({ pool, accounts, credits, models, logs, stats }) {
       : `已统计全部 ${credits.known} 个账号`;
   }
 
-  // 3. 开放模型规模
+  // 3. 开放模型规模（主数字按 客户端可见对话模型 统计，副文案标注原始总数）
+  const visibleModels = models.filter(isClientVisibleModel);
+  const visibleTotal = visibleModels.length || models.length;
   const enabledModels = models.filter((m) => m.setting?.enabled);
-  const families = new Set(models.map(familyOfModel));
-  $('kpi-models-val').textContent = models.length > 0 ? `${enabledModels.length} / ${models.length}` : '—';
+  const familySource = visibleModels.length > 0 ? visibleModels : models;
+  const families = new Set(familySource.map(familyOfModel));
+  $('kpi-models-val').textContent = models.length > 0 ? `${enabledModels.length} / ${visibleTotal}` : '—';
   $('kpi-models-sub').textContent = models.length > 0 ? '已启用' : '未读取目录';
   const modelsBadge = $('kpi-models-badge');
   if (models.length === 0) {
@@ -2000,9 +2060,11 @@ function renderKpis({ pool, accounts, credits, models, logs, stats }) {
     modelsBadge.className = 'badge ok';
     modelsBadge.textContent = `● ${families.size} 家族`;
   }
-  $('kpi-models-note').textContent = models.length > 0
-    ? `覆盖 ${families.size} 个模型家族 · 点击管理`
-    : '请点击刷新模型目录';
+  $('kpi-models-note').textContent = models.length === 0
+    ? '请点击刷新模型目录'
+    : (models.length > visibleTotal
+      ? `对话模型 ${visibleTotal} 个 · 含内部/补全共 ${models.length} 个`
+      : `覆盖 ${families.size} 个模型家族 · 点击管理`);
 
   // 4. 近期调用态势（全真实计算，无日志诚实展示暂无调用）
   const logList = logs || [];
@@ -2085,7 +2147,7 @@ function render() {
   renderAccounts(accounts);
 
   $('catalog-at').textContent = catalog?.at ? `更新于 ${new Date(catalog.at).toLocaleTimeString()}` : '';
-  const sig = JSON.stringify(models.map((m) => [m.id, m.setting, m.credits]));
+  const sig = JSON.stringify([showAllModels, models.map((m) => [m.id, m.setting, m.credits, m.clientVisible, m.category, m.disabled])]);
   if (sig !== renderModels._sig) { renderModels._sig = sig; renderModels(models); }
 
   renderLogs(logs || [], stats || {});
@@ -2178,6 +2240,7 @@ function renderModelCard(m, dup) {
   const name = m.name || m.id;
   const initial = Array.from(String(name))[0] || '?';
   const h = hueOf(m.id);
+  const catBadge = categoryBadgeOf(m);
 
   let seg = '';
   if (efforts.length === 0) {
@@ -2209,6 +2272,7 @@ function renderModelCard(m, dup) {
       <div class="tile-icon h${h}">${esc(initial)}</div>
       <div class="tile-text">
         <div class="tile-title">${esc(name)}
+          ${catBadge ? `<span class="badge ${catBadge.cls}">${esc(catBadge.label)}</span>` : ''}
           ${isDup ? '<span class="badge warn" title="多个模型同名，客户端必须填 id">重名</span>' : ''}
           ${on && active === null && efforts.length ? '<span class="badge mute">不思考</span>' : ''}
         </div>
@@ -2233,12 +2297,32 @@ function renderModelCard(m, dup) {
 function renderModels(models) {
   const host = $('models-list');
   const famBar = $('model-family-filter');
+  const rawToggle = $('toggle-all-models');
+  const rawCnt = $('raw-models-cnt');
   const kw = ($('model-search')?.value || '').trim().toLowerCase();
+
+  const visibleOnly = models.filter(isClientVisibleModel);
+  const hasHiddenRaw = models.length > visibleOnly.length;
+  if (rawToggle) {
+    rawToggle.classList.toggle('sel', showAllModels);
+    rawToggle.setAttribute('aria-pressed', showAllModels ? 'true' : 'false');
+    rawToggle.hidden = models.length === 0;
+  }
+  if (rawCnt) {
+    rawCnt.textContent = models.length > 0 ? String(models.length) : '';
+  }
+
+  // 默认仅展示客户端可见对话模型；在「已启用」筛选下保留用户已勾选的非可见模型便于关闭
+  let scoped = showAllModels
+    ? models
+    : (modelFilter === 'on'
+      ? models.filter((m) => m.setting?.enabled === true)
+      : visibleOnly);
 
   // 先按关键词和启用态过滤，再统计各家族数量
   let base = kw
-    ? models.filter((m) => String(m.name || '').toLowerCase().includes(kw) || m.id.toLowerCase().includes(kw))
-    : models;
+    ? scoped.filter((m) => String(m.name || '').toLowerCase().includes(kw) || String(m.id || '').toLowerCase().includes(kw))
+    : scoped;
   if (modelFilter === 'on') base = base.filter((m) => m.setting?.enabled === true);
   else if (modelFilter === 'off') base = base.filter((m) => m.setting?.enabled !== true);
 
@@ -2272,8 +2356,9 @@ function renderModels(models) {
     return;
   }
   if (!list.length) {
-    const why = modelFilter === 'on' ? '已启用的模型' : modelFilter === 'off' ? '未启用的模型' : '模型';
-    host.innerHTML = `<div class="empty">没有匹配的${why}${kw ? `（关键词「${esc(kw)}」）` : ''}</div>`;
+    const why = modelFilter === 'on' ? '已启用的模型' : modelFilter === 'off' ? '未启用的模型' : (showAllModels ? '模型' : '客户端对话模型');
+    const hint = !showAllModels && hasHiddenRaw && kw ? '，可开启「显示全部原始模型」继续查找' : '';
+    host.innerHTML = `<div class="empty">没有匹配的${why}${kw ? `（关键词「${esc(kw)}」）` : ''}${hint}</div>`;
     return;
   }
 
@@ -2329,6 +2414,12 @@ $('model-family-filter').addEventListener('click', (e) => {
   const btn = e.target.closest('[data-family]');
   if (!btn) return;
   modelFamily = btn.dataset.family;
+  renderModels._sig = undefined;
+  renderModels(state?.catalog?.models || []);
+});
+
+$('toggle-all-models').addEventListener('click', () => {
+  showAllModels = !showAllModels;
   renderModels._sig = undefined;
   renderModels(state?.catalog?.models || []);
 });
@@ -2642,7 +2733,9 @@ $('btn-catalog-2').addEventListener('click', async () => {
   toast('正在读取模型目录…');
   try {
     const r = await api('/api/catalog/refresh', { method: 'POST', body: '{}' });
-    toast(`已读取 ${r.count} 个模型`);
+    toast(typeof r.visibleCount === 'number' && r.visibleCount !== r.count
+      ? `已读取 ${r.visibleCount} 个对话模型（原始共 ${r.count} 个）`
+      : `已读取 ${r.count} 个模型`);
   } catch (err) { toast(err.message, true); }
   renderModels._sig = undefined;
   refresh().catch(() => {});
@@ -2653,7 +2746,7 @@ $('btn-disable-all').addEventListener('click', () => setAll(false));
 async function setAll(enabled) {
   try {
     const r = await api('/api/models/enable-all', { method: 'POST', body: JSON.stringify({ enabled }) });
-    toast(`${enabled ? '已启用' : '已停用'} ${r.count} 个模型`);
+    toast(enabled ? `已启用 ${r.count} 个对话模型` : '已停用全部模型');
   } catch (err) { toast(err.message, true); }
   renderModels._sig = undefined;
   refresh().catch(() => {});

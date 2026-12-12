@@ -1,7 +1,7 @@
 // 账号池与调度：选号、并发、令牌续期、用量记账。
 // 设计底线：任何一次失败都要能说清“是哪个号、什么原因”，不静默吞错。
 import { EventEmitter } from 'node:events';
-import { Upstream } from './upstream.js';
+import { Upstream, isCatalogModelClientVisible } from './upstream.js';
 import { loadAccounts, saveAccounts, accountIdOf } from './accounts.js';
 import { loadModelSettings, saveModelSettings, normalizeModelSetting, effectiveSettings } from './modelsettings.js';
 
@@ -427,7 +427,13 @@ export class Pool extends EventEmitter {
           }
         });
         if (!res.ok) throw res.error;
-        const models = res.data;
+        const models = (Array.isArray(res.data) ? res.data : []).map((model) => ({
+          ...model,
+          disabled: Boolean(model?.disabled),
+          labels: Array.isArray(model?.labels) ? model.labels : [],
+          category: typeof model?.category === 'string' ? model.category : (model?.disabled ? 'disabled' : 'chat'),
+          clientVisible: isCatalogModelClientVisible(model),
+        }));
         this.catalogAt = NOW();
         this.catalog = models;
         this.catalogAccountId = account.id;
@@ -456,10 +462,24 @@ export class Pool extends EventEmitter {
     return merged;
   }
 
-  /** 批量启用/禁用（面板上的「一键启用」）。 */
-  setAllModelsEnabled(enabled) {
+  /**
+   * 批量启用/禁用（面板上的「全部启用 / 全部停用」）。
+   *
+   * 默认批量启用只作用于客户端可见对话模型（clientVisible !== false），
+   * 避免误把补全/生图视频/废弃/内部模型一并勾选；停用默认作用于全目录。
+   */
+  setAllModelsEnabled(enabled, { modelIds, includeAll = false } = {}) {
+    const catalog = this.catalog || [];
+    let targets = catalog;
+    if (Array.isArray(modelIds)) {
+      const idSet = new Set(modelIds.filter((id) => typeof id === 'string' && id !== ''));
+      targets = catalog.filter((model) => idSet.has(model.id));
+    } else if (enabled && !includeAll) {
+      const visible = catalog.filter((model) => isCatalogModelClientVisible(model));
+      targets = visible.length > 0 ? visible : catalog;
+    }
     const next = { ...this.modelSettings };
-    for (const model of this.catalog || []) {
+    for (const model of targets) {
       next[model.id] = normalizeModelSetting({
         ...(next[model.id] ?? {}),
         enabled,
@@ -467,7 +487,7 @@ export class Pool extends EventEmitter {
     }
     this.modelSettings = next;
     saveModelSettings(next);
-    return next;
+    return { settings: next, count: targets.length };
   }
 
   /** 当前生效的模型设置快照（含"没设置时上游默认值"），给面板与 /v1/models 用。 */

@@ -478,7 +478,10 @@ export class Upstream {
     }
     const payload = await response.json();
     const models = payload?.data?.models ?? payload?.models ?? [];
-    return models.map(normalizeCatalogModel).filter((model) => typeof model.id === 'string' && model.id !== '');
+    const ctx = extractCatalogContext(payload);
+    return models
+      .map((model) => normalizeCatalogModel(model, ctx))
+      .filter((model) => typeof model.id === 'string' && model.id !== '');
   }
 
 
@@ -636,6 +639,114 @@ export class Upstream {
   }
 }
 
+const AGENT_PRIMARY_TAGS = new Set(['default', 'cli', 'model:craft']);
+const MEDIA_MODEL_TAGS = new Set(['text-to-image', 'image-to-image', 'text-to-video', 'image-to-video']);
+
+function collectCompletionIds(node, target) {
+  if (!node || typeof node !== 'object') return;
+  if (typeof node.model === 'string' && node.model.trim() !== '') {
+    target.add(node.model.trim());
+  }
+  if (Array.isArray(node.models)) {
+    for (const item of node.models) {
+      if (typeof item === 'string' && item.trim() !== '') target.add(item.trim());
+    }
+  }
+  for (const [key, value] of Object.entries(node)) {
+    if (key === 'model' || key === 'models') continue;
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      collectCompletionIds(value, target);
+    }
+  }
+}
+
+/**
+ * 从 `/v3/config` 响应中提取模型可见性与分类所需的上下文：
+ *   - agentModelIds：WorkBuddy 主力对话/Agent 实际暴露给客户端的模型 ID 集合；
+ *   - completionModelIds：补全子系统声明使用的模型 ID 集合。
+ */
+export function extractCatalogContext(payload) {
+  const data = payload?.data && typeof payload.data === 'object' ? payload.data : (payload && typeof payload === 'object' ? payload : {});
+  const agentModelIds = new Set();
+  const agents = Array.isArray(data.agents) ? data.agents : [];
+  if (agents.length > 0) {
+    const selected = [];
+    for (let i = 0; i < agents.length; i += 1) {
+      const agent = agents[i];
+      if (!agent || typeof agent !== 'object') continue;
+      const tags = Array.isArray(agent.tags) ? agent.tags.map((t) => String(t).toLowerCase()) : [];
+      if (i === 0 || tags.some((tag) => AGENT_PRIMARY_TAGS.has(tag))) {
+        selected.push(agent);
+      }
+    }
+    for (const agent of selected) {
+      if (!Array.isArray(agent.models)) continue;
+      for (const id of agent.models) {
+        if (typeof id === 'string' && id.trim() !== '') agentModelIds.add(id.trim());
+      }
+    }
+  }
+
+  const completionModelIds = new Set();
+  if (data.completion && typeof data.completion === 'object') {
+    collectCompletionIds(data.completion, completionModelIds);
+  }
+
+  return { agentModelIds, completionModelIds };
+}
+
+function toStringSet(value) {
+  if (value instanceof Set) return value;
+  if (Array.isArray(value)) return new Set(value.filter((item) => typeof item === 'string' && item.trim() !== ''));
+  return null;
+}
+
+function classifyCatalogModel({ id, name, descriptionZh, descriptionEn, disabled, labels, tags, hasVideoGeneration, maxOutputTokens, supportsToolCall, completionModelIds }) {
+  const idStr = typeof id === 'string' ? id : '';
+  const idLower = idStr.toLowerCase();
+  const text = `${name || ''} ${descriptionZh || ''} ${descriptionEn || ''}`;
+
+  if (disabled || /废弃|deprecated/i.test(text)) {
+    return 'disabled';
+  }
+  if (
+    hasVideoGeneration
+    || tags.some((tag) => MEDIA_MODEL_TAGS.has(tag.toLowerCase()))
+    || idLower.includes('-image-')
+    || idLower.includes('-video-')
+    || /(?:^|[-_])(t2v|i2v)(?:$|[-_])/i.test(idLower)
+  ) {
+    return 'media';
+  }
+  if (
+    (completionModelIds && completionModelIds.has(idStr))
+    || idLower.includes('completion')
+    || idLower.includes('codewise-')
+    || (maxOutputTokens !== null && maxOutputTokens > 0 && maxOutputTokens <= 512 && !supportsToolCall)
+  ) {
+    return 'completion';
+  }
+  if (
+    labels.some((label) => label.toLowerCase() === 'enterprise:selfhost')
+    || /^hy4(dev|ctrl|-preview)/i.test(idStr)
+  ) {
+    return 'internal';
+  }
+  return 'chat';
+}
+
+/**
+ * 兼容旧缓存/持久化目录对象的可见性判定：
+ * 缺失 `clientVisible` 字段时按已有元字段推断，缺失元字段默认视为可见。
+ */
+export function isCatalogModelClientVisible(model) {
+  if (!model || typeof model !== 'object') return false;
+  if (typeof model.clientVisible === 'boolean') return model.clientVisible;
+  if (model.disabled === true) return false;
+  if (typeof model.category === 'string' && model.category !== 'chat') return false;
+  return true;
+}
+
 /**
  * 把一个上游模型条目归一成网关内部形状。
  *
@@ -645,7 +756,7 @@ export class Upstream {
  *   - 越界/非字符串的档位一律过滤掉。
  * 因为面板上这些开关会真的影响发给上游的请求，编一个默认值等于伪造能力。
  */
-export function normalizeCatalogModel(model) {
+export function normalizeCatalogModel(model, ctx = {}) {
   const reasoning = model?.reasoning && typeof model.reasoning === 'object' ? model.reasoning : undefined;
   // 上游有两种写法，实测 60 个模型里两种都存在：
   //   supportedEfforts: ['low','high','max']  → 多档可选（19 个模型）
@@ -662,20 +773,59 @@ export function normalizeCatalogModel(model) {
     ? contextWindow.supportedLengths.filter((n) => Number.isFinite(n) && n > 0).map((n) => Math.trunc(n))
     : [];
   const maxInputTokens = Number.isFinite(model?.maxInputTokens) ? Math.trunc(model.maxInputTokens) : null;
+  const maxOutputTokens = Number.isFinite(model?.maxOutputTokens) ? Math.trunc(model.maxOutputTokens) : null;
+  const descriptionZh = typeof model?.descriptionZh === 'string' ? model.descriptionZh : '';
+  const descriptionEn = typeof model?.descriptionEn === 'string' ? model.descriptionEn : '';
+  const credits = model?.credits ?? model?.credit ?? null;
+  const supportsToolCall = model?.supportsToolCall === true;
+  const disabled = Boolean(model?.disabled);
+  const labels = Array.isArray(model?.labels) ? model.labels.filter((label) => typeof label === 'string') : [];
+  const tags = Array.isArray(model?.tags) ? model.tags.filter((tag) => typeof tag === 'string') : [];
+  const hasVideoGeneration = Boolean(model?.videoGeneration ?? model?.hasVideoGeneration);
+
+  const agentModelIds = toStringSet(ctx?.agentModelIds);
+  const completionModelIds = toStringSet(ctx?.completionModelIds);
+  const category = classifyCatalogModel({
+    id: model?.id,
+    name: model?.name || model?.id,
+    descriptionZh,
+    descriptionEn,
+    disabled,
+    labels,
+    tags,
+    hasVideoGeneration,
+    maxOutputTokens,
+    supportsToolCall,
+    completionModelIds,
+  });
+
+  const hasCredits = credits !== null && credits !== undefined && String(credits).trim() !== '';
+  const hasCraftTag = tags.some((tag) => tag.toLowerCase() === 'craft');
+  const clientVisible = category === 'chat' && (
+    agentModelIds && agentModelIds.size > 0
+      ? agentModelIds.has(model?.id)
+      : (hasCraftTag || hasCredits)
+  );
+
   return {
     id: model?.id,
     name: model?.name || model?.id,
     vendor: model?.vendor ?? null,
-    credits: model?.credits ?? model?.credit ?? null,
-    descriptionZh: typeof model?.descriptionZh === 'string' ? model.descriptionZh : '',
-    descriptionEn: typeof model?.descriptionEn === 'string' ? model.descriptionEn : '',
+    credits,
+    descriptionZh,
+    descriptionEn,
     supportsImages: model?.supportsImages === true,
-    supportsToolCall: model?.supportsToolCall === true,
+    supportsToolCall,
     supportsReasoning: model?.supportsReasoning === true,
     onlyReasoning: model?.onlyReasoning === true,
     maxInputTokens,
-    maxOutputTokens: Number.isFinite(model?.maxOutputTokens) ? Math.trunc(model.maxOutputTokens) : null,
-    tags: Array.isArray(model?.tags) ? model.tags.filter((tag) => typeof tag === 'string') : [],
+    maxOutputTokens,
+    disabled,
+    labels,
+    tags,
+    hasVideoGeneration,
+    category,
+    clientVisible,
     // 推理强度档位：这是「我该给这个模型传什么 effort」的唯一依据
     reasoning: reasoning
       ? {

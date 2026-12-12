@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { ChatBridge, normalizeChunk, readChunks } from './bridge.js';
-import { shapeChatBody } from './upstream.js';
+import { shapeChatBody, isCatalogModelClientVisible } from './upstream.js';
 import { applyModelSettings } from './modelsettings.js';
 import { findApiKey, ensureApiKey, newApiKey, maskKey, saveConfig } from './config.js';
 import { redact, parseAuthDocument, parseImportPayload, mergeScanned, accountIdOf } from './accounts.js';
@@ -153,15 +153,17 @@ async function handleOpenAi(req, res, url, { config, pool, bridge, log }) {
   if (req.method === 'GET' && url.pathname === '/v1/models') {
     const models = pool.catalog || [];
     const settings = pool.modelSnapshot();
+    const hasEnabled = settings.size > 0 && [...settings.values()].some((item) => item.enabled);
+    const visibleFallback = models.filter((model) => isCatalogModelClientVisible(model));
+    // 只列出用户在面板里启用的模型：这和「全部启用」是同一个开关，
+    // 否则客户端看到一堆模型却不知道哪些真的配好了。
+    // 一个都没启用时，优先只兜底暴露客户端可见对话模型，避免把补全/视频/废弃模型暴露给客户端。
+    const exposed = hasEnabled
+      ? models.filter((model) => settings.get(model.id)?.enabled)
+      : (visibleFallback.length > 0 ? visibleFallback : models);
     return sendJson(res, 200, {
       object: 'list',
-      // 只列出用户在面板里启用的模型：这和「一键启用」是同一个开关，
-      // 否则客户端看到一堆模型却不知道哪些真的配好了。
-      // 一个都没启用时退回全部，避免用户刚装好就看到空列表。
-      data: (settings.size > 0 && [...settings.values()].some((item) => item.enabled)
-        ? models.filter((model) => settings.get(model.id)?.enabled)
-        : models
-      ).map((model) => {
+      data: exposed.map((model) => {
         const setting = settings.get(model.id);
         return {
           id: model.id,
@@ -380,6 +382,10 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
     const settingMap = pool.modelSnapshot();
     const catalogModels = (pool.catalog || []).map((model) => ({
       ...model,
+      disabled: Boolean(model?.disabled),
+      labels: Array.isArray(model?.labels) ? model.labels : [],
+      category: typeof model?.category === 'string' ? model.category : (model?.disabled ? 'disabled' : 'chat'),
+      clientVisible: isCatalogModelClientVisible(model),
       setting: settingMap.get(model.id),
     }));
     return sendJson(res, 200, {
@@ -626,7 +632,8 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
 
   if (route === 'POST /api/catalog/refresh') {
     const models = await pool.syncCatalog();
-    return sendJson(res, 200, { count: models.length, models });
+    const visibleCount = models.filter((model) => isCatalogModelClientVisible(model)).length;
+    return sendJson(res, 200, { count: models.length, visibleCount, models });
   }
 
   if (route === 'GET /api/models/settings') {
@@ -634,6 +641,10 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
     const snapshot = pool.modelSnapshot();
     const models = (pool.catalog || []).map((model) => ({
       ...model,
+      disabled: Boolean(model?.disabled),
+      labels: Array.isArray(model?.labels) ? model.labels : [],
+      category: typeof model?.category === 'string' ? model.category : (model?.disabled ? 'disabled' : 'chat'),
+      clientVisible: isCatalogModelClientVisible(model),
       setting: snapshot.get(model.id) ?? undefined,
     }));
     return sendJson(res, 200, { models, at: pool.catalogAt || 0 });
@@ -661,8 +672,12 @@ async function handleApi(req, res, url, { config, pool, log, publicUrl }) {
     if (!pool.catalog || pool.catalog.length === 0) {
       return sendJson(res, 409, { error: { message: '模型目录还没读取，先刷新目录', type: 'no_catalog' } });
     }
-    pool.setAllModelsEnabled(body.enabled !== false);
-    return sendJson(res, 200, { enabled: body.enabled !== false, count: pool.catalog.length });
+    const enabled = body.enabled !== false;
+    const { count } = pool.setAllModelsEnabled(enabled, {
+      modelIds: Array.isArray(body.modelIds) ? body.modelIds : undefined,
+      includeAll: body.includeAll === true,
+    });
+    return sendJson(res, 200, { enabled, count });
   }
 
   if (route === 'POST /api/models/test') {

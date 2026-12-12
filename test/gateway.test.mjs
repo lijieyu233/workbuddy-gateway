@@ -428,6 +428,57 @@ test('网络面：鉴权、模型列表、网关开关', async (t) => {
   assert.equal(translated.status, 503);
 });
 
+test('/v1/models 与批量启用：未勾选时兜底仅暴露客户端可见模型，全部启用不误勾补全/视频/废弃模型', async (t) => {
+  const config = normalizeConfig({ port: 0, gatewayEnabled: true, apiKeys: [] });
+  ensureApiKey(config);
+  const pool = new Pool(config);
+  pool.modelSettings = {};
+  pool.catalog = [
+    { id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash', category: 'chat', clientVisible: true, credits: 'x0.11' },
+    { id: 'glm-5.3', name: 'GLM-5.3', category: 'chat', clientVisible: true, credits: 'x0.69' },
+    { id: 'default-1.1', name: 'Claude-3.7-Sonnet', category: 'chat', clientVisible: false },
+    { id: 'codewise-jump', name: 'codewise-jump', category: 'completion', clientVisible: false },
+    { id: 'kling-video-v3', name: 'Kling-Video-V3', category: 'media', clientVisible: false, hasVideoGeneration: true },
+    { id: 'wb-lite', name: 'wb-lite', category: 'disabled', disabled: true, clientVisible: false },
+  ];
+  const { server } = createGateway({ config, pool });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const key = config.apiKeys[0].key;
+  // 1. 未勾选任何模型时，/v1/models 只兜底返回 clientVisible 模型
+  const fallbackRes = await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${key}` } }).then((r) => r.json());
+  assert.deepEqual(fallbackRes.data.map((m) => m.id), ['deepseek-v4.1-flash', 'glm-5.3']);
+
+  // 2. 点击「全部启用」只批量启用 clientVisible 对话模型
+  const enableAllRes = await fetch(`${base}/api/models/enable-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: true }),
+  }).then((r) => r.json());
+  assert.equal(enableAllRes.count, 2);
+  assert.equal(pool.modelSettings['deepseek-v4.1-flash']?.enabled, true);
+  assert.equal(pool.modelSettings['glm-5.3']?.enabled, true);
+  assert.equal(pool.modelSettings['codewise-jump']?.enabled, undefined);
+  assert.equal(pool.modelSettings['kling-video-v3']?.enabled, undefined);
+  assert.equal(pool.modelSettings['wb-lite']?.enabled, undefined);
+
+  // 3. 手动勾选历史模型后，/v1/models 严格按用户勾选返回（向后兼容）
+  await fetch(`${base}/api/models/enable-all`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ enabled: false }),
+  });
+  await fetch(`${base}/api/models/settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ modelId: 'default-1.1', enabled: true }),
+  });
+  const manualRes = await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${key}` } }).then((r) => r.json());
+  assert.deepEqual(manualRes.data.map((m) => m.id), ['default-1.1']);
+});
+
 test('ChatBridge 遇 401 原地强刷重试，且请求级 11128 不污染账号错误状态', async () => {
   try {
     const { ChatBridge } = bridgeModule;
